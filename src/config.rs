@@ -1,0 +1,330 @@
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// How a prompt string is passed to the underlying agent CLI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptMode {
+    /// Pass prompt as a flag value, e.g. `-p "<prompt>"`.
+    Flag,
+    /// Pass prompt as positional argument(s) at the end of `args`.
+    #[default]
+    Argv,
+    /// Write prompt to the child process stdin.
+    Stdin,
+}
+
+/// Specification for a single attached agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSpec {
+    /// Executable name or absolute path.
+    pub command: String,
+    /// Default base arguments prepended before prompt/extra args.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Extra arguments used only for non-interactive `run` / `fanout`.
+    #[serde(default)]
+    pub run_args: Vec<String>,
+    /// Extra arguments used only for interactive `exec`.
+    #[serde(default)]
+    pub interactive_args: Vec<String>,
+    /// How prompt is delivered in non-interactive `run` mode.
+    #[serde(default)]
+    pub prompt_mode: PromptMode,
+    /// Flag name when `prompt_mode == PromptMode::Flag` (e.g. "-p").
+    #[serde(default)]
+    pub prompt_flag: Option<String>,
+    /// Optional working directory override.
+    #[serde(default)]
+    pub workdir: Option<PathBuf>,
+    /// Environment variables injected when spawning this agent.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Whether this entry is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl AgentSpec {
+    /// Resolve whether the underlying command exists on PATH or as a file.
+    pub fn resolved_path(&self) -> Option<PathBuf> {
+        let p = Path::new(&self.command);
+        if p.is_absolute() || self.command.contains('/') {
+            if p.exists() {
+                return Some(p.to_path_buf());
+            }
+            return None;
+        }
+        which::which(&self.command).ok()
+    }
+
+    /// True if the command binary is currently available.
+    pub fn is_available(&self) -> bool {
+        self.enabled && self.resolved_path().is_some()
+    }
+
+    /// Build argv and optional stdin payload for a non-interactive prompt run.
+    pub fn build_run_invocation(&self, prompt: &str, extra_args: &[String]) -> (Vec<String>, Option<String>) {
+        let mut argv = Vec::new();
+        argv.extend(self.args.iter().cloned());
+        argv.extend(self.run_args.iter().cloned());
+
+        let mut stdin_payload = None;
+        if !prompt.is_empty() {
+            match self.prompt_mode {
+                PromptMode::Flag => {
+                    if let Some(flag) = &self.prompt_flag {
+                        argv.push(flag.clone());
+                    }
+                    argv.push(prompt.to_string());
+                }
+                PromptMode::Argv => {
+                    argv.push(prompt.to_string());
+                }
+                PromptMode::Stdin => {
+                    stdin_payload = Some(prompt.to_string());
+                }
+            }
+        }
+
+        argv.extend(extra_args.iter().cloned());
+        (argv, stdin_payload)
+    }
+
+    /// Build argv for interactive passthrough (`exec`).
+    pub fn build_exec_invocation(&self, extra_args: &[String]) -> Vec<String> {
+        let mut argv = Vec::new();
+        argv.extend(self.args.iter().cloned());
+        argv.extend(self.interactive_args.iter().cloned());
+        argv.extend(extra_args.iter().cloned());
+        argv
+    }
+}
+
+/// Top-level persisted configuration (`~/.config/agentctl/agents.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryConfig {
+    #[serde(default)]
+    pub default_agent: Option<String>,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub agents: BTreeMap<String, AgentSpec>,
+}
+
+fn default_timeout_secs() -> u64 {
+    300
+}
+
+impl Default for RegistryConfig {
+    fn default() -> Self {
+        Self {
+            default_agent: None,
+            timeout_secs: default_timeout_secs(),
+            agents: builtin_presets(),
+        }
+    }
+}
+
+/// Built-in adapters for common AI agent CLIs.
+pub fn builtin_presets() -> BTreeMap<String, AgentSpec> {
+    let mut map = BTreeMap::new();
+
+    map.insert(
+        "claude".to_string(),
+        AgentSpec {
+            command: "claude".to_string(),
+            args: vec![],
+            run_args: vec![],
+            interactive_args: vec![],
+            prompt_mode: PromptMode::Flag,
+            prompt_flag: Some("-p".to_string()),
+            workdir: None,
+            env: BTreeMap::new(),
+            description: Some("Anthropic Claude Code CLI".to_string()),
+            enabled: true,
+        },
+    );
+
+    map.insert(
+        "codex".to_string(),
+        AgentSpec {
+            command: "codex".to_string(),
+            args: vec![],
+            run_args: vec!["exec".to_string()],
+            interactive_args: vec![],
+            prompt_mode: PromptMode::Argv,
+            prompt_flag: None,
+            workdir: None,
+            env: BTreeMap::new(),
+            description: Some("OpenAI Codex CLI".to_string()),
+            enabled: true,
+        },
+    );
+
+    map.insert(
+        "gemini".to_string(),
+        AgentSpec {
+            command: "gemini".to_string(),
+            args: vec![],
+            run_args: vec![],
+            interactive_args: vec![],
+            prompt_mode: PromptMode::Flag,
+            prompt_flag: Some("-p".to_string()),
+            workdir: None,
+            env: BTreeMap::new(),
+            description: Some("Google Gemini CLI".to_string()),
+            enabled: true,
+        },
+    );
+
+    map.insert(
+        "agy".to_string(),
+        AgentSpec {
+            command: "agy".to_string(),
+            args: vec![],
+            run_args: vec![],
+            interactive_args: vec![],
+            prompt_mode: PromptMode::Argv,
+            prompt_flag: None,
+            workdir: None,
+            env: BTreeMap::new(),
+            description: Some("Google Antigravity CLI".to_string()),
+            enabled: true,
+        },
+    );
+
+    map.insert(
+        "ollama".to_string(),
+        AgentSpec {
+            command: "ollama".to_string(),
+            args: vec!["run".to_string(), "llama3.2".to_string()],
+            run_args: vec![],
+            interactive_args: vec![],
+            prompt_mode: PromptMode::Argv,
+            prompt_flag: None,
+            workdir: None,
+            env: BTreeMap::new(),
+            description: Some("Local Ollama runner".to_string()),
+            enabled: true,
+        },
+    );
+
+    map
+}
+
+/// Resolve the config file path (`AGENTCTL_CONFIG` or `~/.config/agentctl/agents.toml`).
+pub fn config_path() -> Result<PathBuf> {
+    if let Ok(custom) = std::env::var("AGENTCTL_CONFIG")
+        && !custom.trim().is_empty()
+    {
+        return Ok(PathBuf::from(custom));
+    }
+    let base = dirs::config_dir().context("unable to resolve user config directory")?;
+    Ok(base.join("agentctl").join("agents.toml"))
+}
+
+impl RegistryConfig {
+    /// Load config from disk, or initialize with built-in presets if absent.
+    pub fn load() -> Result<Self> {
+        let path = config_path()?;
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read config at {}", path.display()))?;
+        let parsed: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse TOML config at {}", path.display()))?;
+        Ok(parsed)
+    }
+
+    /// Persist config to disk, creating parent directories as needed.
+    pub fn save(&self) -> Result<PathBuf> {
+        let path = config_path()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create config dir {}", parent.display()))?;
+        }
+        let serialized = toml::to_string_pretty(self).context("failed to serialize config")?;
+        fs::write(&path, serialized)
+            .with_context(|| format!("failed to write config to {}", path.display()))?;
+        Ok(path)
+    }
+
+    /// Look up an agent by name, returning a clear error if missing or disabled.
+    pub fn get_agent(&self, name: &str) -> Result<&AgentSpec> {
+        let spec = self
+            .agents
+            .get(name)
+            .with_context(|| format!("agent '{name}' not attached; run `agentctl list` or `agentctl attach`"))?;
+        if !spec.enabled {
+            bail!("agent '{name}' is disabled in config");
+        }
+        Ok(spec)
+    }
+
+    /// Attach or update an agent entry.
+    pub fn attach(&mut self, name: String, spec: AgentSpec) {
+        self.agents.insert(name, spec);
+    }
+
+    /// Detach an agent entry, returning true if it existed.
+    pub fn detach(&mut self, name: &str) -> bool {
+        if self.default_agent.as_deref() == Some(name) {
+            self.default_agent = None;
+        }
+        self.agents.remove(name).is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_flag_invocation() {
+        let presets = builtin_presets();
+        let claude = presets.get("claude").unwrap();
+        let (argv, stdin) = claude.build_run_invocation("hello", &["--verbose".into()]);
+        assert_eq!(argv, vec!["-p", "hello", "--verbose"]);
+        assert!(stdin.is_none());
+    }
+
+    #[test]
+    fn builds_argv_invocation() {
+        let presets = builtin_presets();
+        let codex = presets.get("codex").unwrap();
+        let (argv, stdin) = codex.build_run_invocation("fix bug", &[]);
+        assert_eq!(argv, vec!["exec", "fix bug"]);
+        assert!(stdin.is_none());
+    }
+
+    #[test]
+    fn builds_stdin_invocation() {
+        let spec = AgentSpec {
+            command: "cat".into(),
+            args: vec![],
+            run_args: vec![],
+            interactive_args: vec![],
+            prompt_mode: PromptMode::Stdin,
+            prompt_flag: None,
+            workdir: None,
+            env: BTreeMap::new(),
+            description: None,
+            enabled: true,
+        };
+        let (argv, stdin) = spec.build_run_invocation("stream me", &[]);
+        assert!(argv.is_empty());
+        assert_eq!(stdin.as_deref(), Some("stream me"));
+    }
+}
