@@ -1,27 +1,25 @@
 use crate::config::{AgentSpec, PromptMode, RegistryConfig};
-use crate::runner::{RunOptions, StreamEvent, run_agent};
+use crate::runner::{RunOptions, RunResult, StreamEvent, run_agent};
 use anyhow::Result;
-use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEventKind,
+};
 use crossterm::execute;
-use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum InputMode {
-    Normal,
-    Prompt,
-    Attach,
-}
 
 #[derive(Debug, Clone)]
 enum LogKind {
@@ -44,12 +42,16 @@ struct AppState {
     logs: BTreeMap<String, Vec<LogEntry>>,
     running: HashSet<String>,
     last_status: BTreeMap<String, (i32, u128)>,
-    mode: InputMode,
     input: String,
+    cursor: usize, // byte index in `input`
+    history: Vec<String>,
+    history_idx: Option<usize>,
+    attach_open: bool,
     attach_input: String,
     scroll: u16,
     auto_scroll: bool,
     status_msg: String,
+    pill_rects: Vec<(Rect, usize)>,
 }
 
 impl AppState {
@@ -61,28 +63,63 @@ impl AppState {
                 name.clone(),
                 vec![LogEntry {
                     kind: LogKind::System,
-                    text: format!("Attached `{}` ({})", name, config.agents[name].command),
+                    text: format!("Ready: `{}` ({})", name, config.agents[name].command),
                 }],
             );
         }
+        // Default selection to first available agent if any
+        let selected = agent_names
+            .iter()
+            .position(|n| config.agents[n].is_available())
+            .unwrap_or(0);
+
         Self {
             config,
             agent_names,
-            selected: 0,
+            selected,
             logs,
             running: HashSet::new(),
             last_status: BTreeMap::new(),
-            mode: InputMode::Normal,
             input: String::new(),
+            cursor: 0,
+            history: Vec::new(),
+            history_idx: None,
+            attach_open: false,
             attach_input: String::new(),
             scroll: 0,
             auto_scroll: true,
-            status_msg: "i: prompt | Ctrl+B: broadcast | a: attach | j/k: switch | q: quit".into(),
+            status_msg: "Tab: switch agent | Enter: send | @agent / @all | Ctrl+B: broadcast | Ctrl+N: attach | Ctrl+Q: quit".into(),
+            pill_rects: Vec::new(),
         }
     }
 
     fn selected_name(&self) -> Option<&str> {
         self.agent_names.get(self.selected).map(|s| s.as_str())
+    }
+
+    fn next_agent(&mut self) {
+        if !self.agent_names.is_empty() {
+            self.selected = (self.selected + 1) % self.agent_names.len();
+            self.auto_scroll = true;
+        }
+    }
+
+    fn prev_agent(&mut self) {
+        if !self.agent_names.is_empty() {
+            self.selected = if self.selected == 0 {
+                self.agent_names.len() - 1
+            } else {
+                self.selected - 1
+            };
+            self.auto_scroll = true;
+        }
+    }
+
+    fn select_index(&mut self, idx: usize) {
+        if idx < self.agent_names.len() {
+            self.selected = idx;
+            self.auto_scroll = true;
+        }
     }
 
     fn push_log(&mut self, agent: &str, kind: LogKind, text: String) {
@@ -92,8 +129,10 @@ impl AppState {
             .push(LogEntry { kind, text });
     }
 
-    fn refresh_names(&mut self) {
-        let prev = self.selected_name().map(|s| s.to_string());
+    fn refresh_names(&mut self, focus: Option<&str>) {
+        let prev = focus
+            .map(|s| s.to_string())
+            .or_else(|| self.selected_name().map(|s| s.to_string()));
         self.agent_names = self.config.agents.keys().cloned().collect();
         for name in &self.agent_names {
             self.logs.entry(name.clone()).or_default();
@@ -108,19 +147,80 @@ impl AppState {
             self.selected = self.agent_names.len().saturating_sub(1);
         }
     }
+
+    fn insert_char(&mut self, c: char) {
+        self.input.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            let prev = self.input[..self.cursor]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.input.drain(prev..self.cursor);
+            self.cursor = prev;
+        }
+    }
+
+    fn delete_char(&mut self) {
+        if self.cursor < self.input.len()
+            && let Some((_, ch)) = self.input[self.cursor..].char_indices().next()
+        {
+            self.input.drain(self.cursor..self.cursor + ch.len_utf8());
+        }
+    }
+
+    fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor = self.input[..self.cursor]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+        }
+    }
+
+    fn move_right(&mut self) {
+        if self.cursor < self.input.len()
+            && let Some((_, ch)) = self.input[self.cursor..].char_indices().next()
+        {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn delete_word_back(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let before = &self.input[..self.cursor];
+        let trimmed = before.trim_end();
+        let new_pos = trimmed
+            .rfind(char::is_whitespace)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        self.input.drain(new_pos..self.cursor);
+        self.cursor = new_pos;
+    }
 }
 
 pub async fn run_tui(config: RegistryConfig) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let res = tui_loop(&mut terminal, AppState::new(config)).await;
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
     res
 }
@@ -134,32 +234,50 @@ async fn tui_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(80));
 
     loop {
-        terminal.draw(|f| draw_ui(f, &app))?;
+        terminal.draw(|f| draw_ui(f, &mut app))?;
 
         tokio::select! {
             _ = tick.tick() => {}
             Some(ev) = rx.recv() => {
                 handle_stream_event(&mut app, ev);
             }
-            Some(Ok(Event::Key(key))) = events.next() => {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                    break;
-                }
-                match app.mode {
-                    InputMode::Normal => {
-                        if handle_normal_key(&mut app, key.code, key.modifiers, &tx) {
+            Some(Ok(ev)) = events.next() => {
+                match ev {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('q'))
+                        {
                             break;
                         }
+                        if app.attach_open {
+                            handle_attach_key(&mut app, key.code);
+                        } else {
+                            handle_key(&mut app, key.code, key.modifiers, &tx);
+                        }
                     }
-                    InputMode::Prompt => {
-                        handle_prompt_key(&mut app, key.code, key.modifiers, &tx);
+                    Event::Mouse(mouse) => {
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                let col = mouse.column;
+                                let row = mouse.row;
+                                if let Some((_, idx)) = app.pill_rects.iter().find(|(r, _)| {
+                                    col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+                                }) {
+                                    app.select_index(*idx);
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                app.auto_scroll = false;
+                                app.scroll = app.scroll.saturating_sub(3);
+                            }
+                            MouseEventKind::ScrollDown => {
+                                app.auto_scroll = false;
+                                app.scroll = app.scroll.saturating_add(3);
+                            }
+                            _ => {}
+                        }
                     }
-                    InputMode::Attach => {
-                        handle_attach_key(&mut app, key.code);
-                    }
+                    _ => {}
                 }
             }
         }
@@ -177,7 +295,8 @@ fn handle_stream_event(app: &mut AppState, ev: StreamEvent) {
         }
         StreamEvent::Finished(res) => {
             app.running.remove(&res.agent);
-            app.last_status.insert(res.agent.clone(), (res.exit_code, res.duration_ms));
+            app.last_status
+                .insert(res.agent.clone(), (res.exit_code, res.duration_ms));
             let tag = if res.timed_out {
                 format!("[timeout after {}ms]", res.duration_ms)
             } else {
@@ -186,70 +305,6 @@ fn handle_stream_event(app: &mut AppState, ev: StreamEvent) {
             app.push_log(&res.agent, LogKind::System, tag);
         }
     }
-}
-
-fn handle_normal_key(
-    app: &mut AppState,
-    code: KeyCode,
-    _modifiers: KeyModifiers,
-    _tx: &mpsc::UnboundedSender<StreamEvent>,
-) -> bool {
-    match code {
-        KeyCode::Char('q') => return true,
-        KeyCode::Char('i') | KeyCode::Char('/') => {
-            app.mode = InputMode::Prompt;
-        }
-        KeyCode::Char('a') => {
-            app.attach_input.clear();
-            app.mode = InputMode::Attach;
-        }
-        KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
-            if !app.agent_names.is_empty() {
-                app.selected = (app.selected + 1) % app.agent_names.len();
-                app.auto_scroll = true;
-            }
-        }
-        KeyCode::Char('k') | KeyCode::Up => {
-            if !app.agent_names.is_empty() {
-                app.selected = if app.selected == 0 {
-                    app.agent_names.len() - 1
-                } else {
-                    app.selected - 1
-                };
-                app.auto_scroll = true;
-            }
-        }
-        KeyCode::Char('c') => {
-            if let Some(name) = app.selected_name().map(|s| s.to_string()) {
-                app.logs.insert(name, Vec::new());
-                app.scroll = 0;
-            }
-        }
-        KeyCode::Char('r') => {
-            if let Ok(reloaded) = RegistryConfig::load() {
-                app.config = reloaded;
-                app.refresh_names();
-                app.status_msg = "Reloaded config".into();
-            }
-        }
-        KeyCode::Char('g') => {
-            app.auto_scroll = false;
-            app.scroll = 0;
-        }
-        KeyCode::Char('G') => {
-            app.auto_scroll = true;
-        }
-        KeyCode::PageDown => {
-            app.auto_scroll = false;
-            app.scroll = app.scroll.saturating_add(10);
-        }
-        KeyCode::PageUp => {
-            app.auto_scroll = false;
-            app.scroll = app.scroll.saturating_sub(10);
-        }
-        _ => {}
-    }
-    false
 }
 
 fn spawn_prompt(
@@ -272,7 +327,7 @@ fn spawn_prompt(
                 agent: agent_name.clone(),
                 line: format!("error: {err:#}"),
             });
-            let _ = tx.send(StreamEvent::Finished(crate::runner::RunResult {
+            let _ = tx.send(StreamEvent::Finished(RunResult {
                 agent: agent_name,
                 command: spec.command,
                 exit_code: 1,
@@ -285,61 +340,175 @@ fn spawn_prompt(
     });
 }
 
-fn handle_prompt_key(
+fn send_to_all_ready(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<StreamEvent>) {
+    let targets: Vec<(String, AgentSpec)> = app
+        .config
+        .agents
+        .iter()
+        .filter(|(_, spec)| spec.is_available())
+        .map(|(n, s)| (n.clone(), s.clone()))
+        .collect();
+    let count = targets.len();
+    for (name, spec) in targets {
+        spawn_prompt(app, name, spec, prompt.clone(), tx.clone());
+    }
+    app.auto_scroll = true;
+    app.status_msg = format!("Broadcasted to {count} ready agents");
+}
+
+fn submit_prompt(app: &mut AppState, tx: &mpsc::UnboundedSender<StreamEvent>) {
+    let raw = std::mem::take(&mut app.input);
+    app.cursor = 0;
+    app.history_idx = None;
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    app.history.push(raw.clone());
+
+    // Inline @agent or @all routing
+    if let Some(rest) = trimmed.strip_prefix('@')
+        && let Some((target, body)) = rest.split_once(char::is_whitespace)
+    {
+        let body = body.trim().to_string();
+        if !body.is_empty() {
+            if target == "all" {
+                send_to_all_ready(app, body, tx);
+                return;
+            }
+            if let Some(idx) = app.agent_names.iter().position(|n| n == target) {
+                app.select_index(idx);
+                let spec = app.config.agents[target].clone();
+                if spec.is_available() {
+                    spawn_prompt(app, target.to_string(), spec, body, tx.clone());
+                    app.auto_scroll = true;
+                } else {
+                    app.push_log(
+                        target,
+                        LogKind::Stderr,
+                        format!("command `{}` not found on PATH", spec.command),
+                    );
+                }
+                return;
+            }
+        }
+    }
+
+    if let Some(name) = app.selected_name().map(|s| s.to_string())
+        && let Some(spec) = app.config.agents.get(&name).cloned()
+    {
+        if !spec.is_available() {
+            app.push_log(
+                &name,
+                LogKind::Stderr,
+                format!("command `{}` not found on PATH", spec.command),
+            );
+        } else {
+            spawn_prompt(app, name, spec, trimmed.to_string(), tx.clone());
+            app.auto_scroll = true;
+        }
+    }
+}
+
+fn handle_key(
     app: &mut AppState,
     code: KeyCode,
     modifiers: KeyModifiers,
     tx: &mpsc::UnboundedSender<StreamEvent>,
 ) {
+    // Quick number jump with Alt+1..9
+    if modifiers.contains(KeyModifiers::ALT)
+        && let KeyCode::Char(c) = code
+        && let Some(digit) = c.to_digit(10)
+        && digit >= 1
+    {
+        app.select_index((digit - 1) as usize);
+        return;
+    }
+
     match code {
-        KeyCode::Esc => {
-            app.mode = InputMode::Normal;
+        // Instant agent switching
+        KeyCode::Tab => app.next_agent(),
+        KeyCode::BackTab => app.prev_agent(),
+        KeyCode::Up if app.input.is_empty() => app.prev_agent(),
+        KeyCode::Down if app.input.is_empty() => app.next_agent(),
+        KeyCode::Up if !app.history.is_empty() => {
+            let next_idx = match app.history_idx {
+                None => app.history.len() - 1,
+                Some(i) => i.saturating_sub(1),
+            };
+            app.history_idx = Some(next_idx);
+            app.input = app.history[next_idx].clone();
+            app.cursor = app.input.len();
         }
+        KeyCode::Down if app.history_idx.is_some() => {
+            if let Some(i) = app.history_idx {
+                if i + 1 < app.history.len() {
+                    app.history_idx = Some(i + 1);
+                    app.input = app.history[i + 1].clone();
+                } else {
+                    app.history_idx = None;
+                    app.input.clear();
+                }
+                app.cursor = app.input.len();
+            }
+        }
+
+        // Actions
+        KeyCode::Enter => submit_prompt(app, tx),
         KeyCode::Char('b') if modifiers.contains(KeyModifiers::CONTROL) => {
             let prompt = std::mem::take(&mut app.input);
-            if prompt.trim().is_empty() {
-                return;
-            }
-            let targets: Vec<(String, AgentSpec)> = app
-                .config
-                .agents
-                .iter()
-                .filter(|(_, spec)| spec.is_available())
-                .map(|(n, s)| (n.clone(), s.clone()))
-                .collect();
-            let count = targets.len();
-            for (name, spec) in targets {
-                spawn_prompt(app, name, spec, prompt.clone(), tx.clone());
-            }
-            app.auto_scroll = true;
-            app.status_msg = format!("Broadcasted to {count} ready agents");
-        }
-        KeyCode::Enter => {
-            let prompt = std::mem::take(&mut app.input);
-            if prompt.trim().is_empty() {
-                return;
-            }
-            if let Some(name) = app.selected_name().map(|s| s.to_string())
-                && let Some(spec) = app.config.agents.get(&name).cloned()
-            {
-                if !spec.is_available() {
-                    app.push_log(
-                        &name,
-                        LogKind::Stderr,
-                        format!("command `{}` not found on PATH", spec.command),
-                    );
-                } else {
-                    spawn_prompt(app, name, spec, prompt, tx.clone());
-                    app.auto_scroll = true;
-                }
+            app.cursor = 0;
+            if !prompt.trim().is_empty() {
+                send_to_all_ready(app, prompt, tx);
             }
         }
-        KeyCode::Backspace => {
-            app.input.pop();
+        KeyCode::Char('n') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.attach_input.clear();
+            app.attach_open = true;
         }
-        KeyCode::Char(c) => {
-            app.input.push(c);
+        KeyCode::Char('l') if modifiers.contains(KeyModifiers::CONTROL) => {
+            if let Some(name) = app.selected_name().map(|s| s.to_string()) {
+                app.logs.insert(name, Vec::new());
+                app.scroll = 0;
+            }
         }
+        KeyCode::Char('r') if modifiers.contains(KeyModifiers::CONTROL) => {
+            if let Ok(reloaded) = RegistryConfig::load() {
+                app.config = reloaded;
+                app.refresh_names(None);
+                app.status_msg = "Reloaded config".into();
+            }
+        }
+
+        // Output scrolling
+        KeyCode::PageUp => {
+            app.auto_scroll = false;
+            app.scroll = app.scroll.saturating_sub(10);
+        }
+        KeyCode::PageDown => {
+            app.auto_scroll = false;
+            app.scroll = app.scroll.saturating_add(10);
+        }
+
+        // Editing keys
+        KeyCode::Left => app.move_left(),
+        KeyCode::Right => app.move_right(),
+        KeyCode::Home => app.cursor = 0,
+        KeyCode::End => app.cursor = app.input.len(),
+        KeyCode::Char('a') if modifiers.contains(KeyModifiers::CONTROL) => app.cursor = 0,
+        KeyCode::Char('e') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.cursor = app.input.len()
+        }
+        KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.input.drain(..app.cursor);
+            app.cursor = 0;
+        }
+        KeyCode::Char('w') if modifiers.contains(KeyModifiers::CONTROL) => app.delete_word_back(),
+        KeyCode::Backspace => app.backspace(),
+        KeyCode::Delete => app.delete_char(),
+        KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => app.insert_char(c),
         _ => {}
     }
 }
@@ -347,11 +516,11 @@ fn handle_prompt_key(
 fn handle_attach_key(app: &mut AppState, code: KeyCode) {
     match code {
         KeyCode::Esc => {
-            app.mode = InputMode::Normal;
+            app.attach_open = false;
         }
         KeyCode::Enter => {
             let raw = std::mem::take(&mut app.attach_input);
-            app.mode = InputMode::Normal;
+            app.attach_open = false;
             if let Some((name, cmd)) = raw.split_once('=').or_else(|| raw.split_once(':')) {
                 let name = name.trim().to_string();
                 let mut parts = cmd.split_whitespace();
@@ -371,8 +540,8 @@ fn handle_attach_key(app: &mut AppState, code: KeyCode) {
                     };
                     app.config.attach(name.clone(), spec);
                     let _ = app.config.save();
-                    app.refresh_names();
-                    app.status_msg = format!("Attached '{name}'");
+                    app.refresh_names(Some(&name));
+                    app.status_msg = format!("Attached & selected '{name}'");
                 }
             } else {
                 app.status_msg = "Format: name=command [args...]".into();
@@ -388,87 +557,72 @@ fn handle_attach_key(app: &mut AppState, code: KeyCode) {
     }
 }
 
-fn draw_ui(f: &mut ratatui::Frame, app: &AppState) {
+fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(3),
-            Constraint::Length(1),
+            Constraint::Length(3), // Top agent pill bar
+            Constraint::Min(8),    // Full-width output
+            Constraint::Length(3), // Always-ready prompt input
+            Constraint::Length(1), // Shortcut footer
         ])
         .split(f.area());
 
-    let ready_count = app
-        .config
-        .agents
-        .values()
-        .filter(|s| s.is_available())
-        .count();
-    let mode_label = match app.mode {
-        InputMode::Normal => Span::styled(
-            " NORMAL ",
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ),
-        InputMode::Prompt => Span::styled(
-            " PROMPT ",
-            Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD),
-        ),
-        InputMode::Attach => Span::styled(
-            " ATTACH ",
-            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
-        ),
-    };
+    // Build clickable agent pills
+    app.pill_rects.clear();
+    let mut pill_spans: Vec<Span> = Vec::new();
+    let mut cursor_x = root[0].x + 1;
+    let pill_y = root[0].y + 1;
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(" agentctl ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw(format!("| {ready_count}/{} ready | ", app.agent_names.len())),
-        mode_label,
-    ]))
-    .block(Block::default().borders(Borders::ALL).title("Universal Agent CLI"));
-    f.render_widget(header, root[0]);
+    for (idx, name) in app.agent_names.iter().enumerate() {
+        let spec = &app.config.agents[name];
+        let avail = spec.is_available();
+        let running = app.running.contains(name);
+        let is_sel = idx == app.selected;
 
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(30), Constraint::Min(30)])
-        .split(root[1]);
+        let icon = if running {
+            "⚡"
+        } else if avail {
+            "●"
+        } else {
+            "○"
+        };
+        let label = format!(" {} {} {} ", idx + 1, icon, name);
+        let width = label.chars().count() as u16;
+        app.pill_rects.push((
+            Rect {
+                x: cursor_x,
+                y: pill_y,
+                width,
+                height: 1,
+            },
+            idx,
+        ));
+        cursor_x = cursor_x.saturating_add(width + 1);
 
-    let items: Vec<ListItem> = app
-        .agent_names
-        .iter()
-        .map(|name| {
-            let spec = &app.config.agents[name];
-            let avail = spec.is_available();
-            let running = app.running.contains(name);
-            let dot = if running {
-                Span::styled("⚡ ", Style::default().fg(Color::Yellow))
-            } else if avail {
-                Span::styled("● ", Style::default().fg(Color::Green))
-            } else {
-                Span::styled("○ ", Style::default().fg(Color::DarkGray))
-            };
-            let suffix = if let Some((code, ms)) = app.last_status.get(name) {
-                format!(" [{code}|{}ms]", ms)
-            } else {
-                String::new()
-            };
-            ListItem::new(Line::from(vec![
-                dot,
-                Span::raw(name.as_str()),
-                Span::styled(suffix, Style::default().fg(Color::DarkGray)),
-            ]))
-        })
-        .collect();
+        let style = if is_sel {
+            Style::default()
+                .fg(Color::Black)
+                .bg(if avail { Color::Cyan } else { Color::Yellow })
+                .add_modifier(Modifier::BOLD)
+        } else if avail {
+            Style::default().fg(Color::White)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
 
-    let mut list_state = ListState::default();
-    if !app.agent_names.is_empty() {
-        list_state.select(Some(app.selected));
+        pill_spans.push(Span::styled(label, style));
+        pill_spans.push(Span::raw(" "));
     }
-    let sidebar = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title("Agents"))
-        .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD));
-    f.render_stateful_widget(sidebar, body[0], &mut list_state);
 
+    let top_bar = Paragraph::new(Line::from(pill_spans)).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" agentctl (Tab / Click / Alt+1..9) "),
+    );
+    f.render_widget(top_bar, root[0]);
+
+    // Full-width output pane
     let active_name = app.selected_name().unwrap_or("none");
     let entries = app.logs.get(active_name).map(|v| v.as_slice()).unwrap_or(&[]);
     let log_lines: Vec<Line> = entries
@@ -479,12 +633,25 @@ fn draw_ui(f: &mut ratatui::Frame, app: &AppState) {
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             )),
             LogKind::Stdout => Line::from(Span::raw(e.text.as_str())),
-            LogKind::Stderr => Line::from(Span::styled(e.text.as_str(), Style::default().fg(Color::Red))),
-            LogKind::System => Line::from(Span::styled(e.text.as_str(), Style::default().fg(Color::Yellow))),
+            LogKind::Stderr => {
+                Line::from(Span::styled(e.text.as_str(), Style::default().fg(Color::Red)))
+            }
+            LogKind::System => Line::from(Span::styled(
+                e.text.as_str(),
+                Style::default().fg(Color::DarkGray),
+            )),
         })
         .collect();
 
-    let inner_height = body[1].height.saturating_sub(2) as usize;
+    let status_badge = if app.running.contains(active_name) {
+        " running... ".to_string()
+    } else if let Some((code, ms)) = app.last_status.get(active_name) {
+        format!(" exit {code} | {ms}ms ")
+    } else {
+        String::new()
+    };
+
+    let inner_height = root[1].height.saturating_sub(2) as usize;
     let total_lines = log_lines.len();
     let effective_scroll = if app.auto_scroll {
         total_lines.saturating_sub(inner_height) as u16
@@ -496,34 +663,53 @@ fn draw_ui(f: &mut ratatui::Frame, app: &AppState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!("Output: {active_name}")),
+                .title(format!(" {active_name}{status_badge}")),
         )
         .wrap(Wrap { trim: false })
         .scroll((effective_scroll, 0));
-    f.render_widget(output, body[1]);
+    f.render_widget(output, root[1]);
 
-    let prompt_title = if app.mode == InputMode::Prompt {
-        "Prompt (Enter: send | Ctrl+B: broadcast | Esc: normal)"
-    } else {
-        "Prompt (press 'i' to type)"
-    };
-    let input_box = Paragraph::new(app.input.as_str())
-        .block(Block::default().borders(Borders::ALL).title(prompt_title));
+    // Always-active prompt input with real cursor
+    let avail_tag = app
+        .selected_name()
+        .and_then(|n| app.config.agents.get(n))
+        .map(|s| if s.is_available() { "ready" } else { "missing" })
+        .unwrap_or("none");
+
+    let input_box = Paragraph::new(app.input.as_str()).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(format!(" > {active_name} [{avail_tag}] ")),
+    );
     f.render_widget(input_box, root[2]);
 
-    let footer = Paragraph::new(app.status_msg.as_str())
-        .style(Style::default().fg(Color::DarkGray));
+    if !app.attach_open {
+        let before_cursor = &app.input[..app.cursor];
+        let col_offset = before_cursor.chars().count() as u16;
+        let max_x = root[2].x + root[2].width.saturating_sub(2);
+        let cx = (root[2].x + 1 + col_offset).min(max_x);
+        let cy = root[2].y + 1;
+        f.set_cursor_position(Position::new(cx, cy));
+    }
+
+    let footer =
+        Paragraph::new(app.status_msg.as_str()).style(Style::default().fg(Color::DarkGray));
     f.render_widget(footer, root[3]);
 
-    if app.mode == InputMode::Attach {
+    if app.attach_open {
         let popup = centered_rect(60, 20, f.area());
         f.render_widget(Clear, popup);
         let modal = Paragraph::new(app.attach_input.as_str()).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Attach Agent (name=command [args...])"),
+                .border_style(Style::default().fg(Color::Yellow))
+                .title(" Attach Agent (name=command [args...]) "),
         );
         f.render_widget(modal, popup);
+        let cx = (popup.x + 1 + app.attach_input.chars().count() as u16)
+            .min(popup.x + popup.width.saturating_sub(2));
+        f.set_cursor_position(Position::new(cx, popup.y + 1));
     }
 }
 

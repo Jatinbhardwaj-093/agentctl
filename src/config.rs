@@ -161,7 +161,7 @@ pub fn builtin_presets() -> BTreeMap<String, AgentSpec> {
         AgentSpec {
             command: "codex".to_string(),
             args: vec![],
-            run_args: vec!["exec".to_string()],
+            run_args: vec!["exec".to_string(), "--skip-git-repo-check".to_string()],
             interactive_args: vec![],
             prompt_mode: PromptMode::Argv,
             prompt_flag: None,
@@ -195,8 +195,8 @@ pub fn builtin_presets() -> BTreeMap<String, AgentSpec> {
             args: vec![],
             run_args: vec![],
             interactive_args: vec![],
-            prompt_mode: PromptMode::Argv,
-            prompt_flag: None,
+            prompt_mode: PromptMode::Flag,
+            prompt_flag: Some("-p".to_string()),
             workdir: None,
             env: BTreeMap::new(),
             description: Some("Google Antigravity CLI".to_string()),
@@ -305,7 +305,7 @@ mod tests {
         let presets = builtin_presets();
         let codex = presets.get("codex").unwrap();
         let (argv, stdin) = codex.build_run_invocation("fix bug", &[]);
-        assert_eq!(argv, vec!["exec", "fix bug"]);
+        assert_eq!(argv, vec!["exec", "--skip-git-repo-check", "fix bug"]);
         assert!(stdin.is_none());
     }
 

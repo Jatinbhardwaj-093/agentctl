@@ -66,16 +66,19 @@ prompt_flag = "-p"
 
 ## TUI Keybindings
 
+No modal switching: start typing immediately.
+
 | Key | Action |
 |---|---|
-| `i` / `/` | Focus prompt input |
-| `Enter` | Send prompt to selected agent |
+| `Enter` | Send prompt (`@agent ...` or `@all ...` routes inline) |
+| `Tab` / `Shift+Tab` | Switch next / previous agent |
+| `Alt+1..9` or Click | Jump to agent directly |
+| `Up` / `Down` | Prompt history (or switch agent when input empty) |
 | `Ctrl+B` | Broadcast prompt to all ready agents |
-| `j` / `k` / `Tab` | Switch selected agent |
-| `a` | Attach new agent (`name=command [args...]`) |
-| `c` | Clear current agent output |
-| `r` | Reload `agents.toml` |
-| `q` | Quit |
+| `Ctrl+N` | Attach new agent (`name=command [args...]`) |
+| `Ctrl+L` | Clear current agent output |
+| `Ctrl+R` | Reload `agents.toml` |
+| `Ctrl+Q` / `Ctrl+C` | Quit |
 
 ## License
 
