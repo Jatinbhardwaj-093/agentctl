@@ -66,18 +66,24 @@ prompt_flag = "-p"
 
 ## TUI Keybindings
 
-No modal switching: start typing immediately.
+No modal switching: start typing immediately. Ready agents are sorted first.
 
 | Key | Action |
 |---|---|
 | `Enter` | Send prompt (`@agent ...` or `@all ...` routes inline) |
-| `Tab` / `Shift+Tab` | Switch next / previous agent |
-| `Alt+1..9` or Click | Jump to agent directly |
-| `Up` / `Down` | Prompt history (or switch agent when input empty) |
-| `Ctrl+B` | Broadcast prompt to all ready agents |
+| `Shift+Enter` / `Alt+Enter` | Insert newline (bracketed paste also supported) |
+| `Tab` / `Shift+Tab` | Switch next / previous agent (or autocomplete `@mention`) |
+| `Alt+1..9` or Click | Jump to agent pill directly |
+| `Up` / `Down` | Switch agent when empty, else prompt history |
+| `Ctrl+B` | Broadcast prompt to all ready agents (auto-opens split view) |
+| `Ctrl+V` / `F2` | Toggle side-by-side split compare view |
+| `Ctrl+O` | Drop into selected agent's native interactive TTY |
 | `Ctrl+N` | Attach new agent (`name=command [args...]`) |
 | `Ctrl+L` | Clear current agent output |
 | `Ctrl+R` | Reload `agents.toml` |
+| `PgUp` / `PgDn` / Wheel | Scroll output |
+| `Esc` | Cancel running agent (or close overlay / exit split view) |
+| `F1` | Open shortcut help overlay |
 | `Ctrl+Q` / `Ctrl+C` | Quit |
 
 ## License
