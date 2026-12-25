@@ -88,6 +88,9 @@ enum Commands {
         /// Model slug override (e.g. gpt-5.5, gemini-helium-high)
         #[arg(long, short)]
         model: Option<String>,
+        /// Reasoning effort override (low, medium, high, xhigh, max, ultra)
+        #[arg(long)]
+        effort: Option<String>,
         /// Sub-agent ID override (e.g. for agy --agent)
         #[arg(long)]
         agent_id: Option<String>,
@@ -255,6 +258,7 @@ async fn main() -> Result<()> {
             agent,
             prompt,
             model,
+            effort,
             agent_id,
             cwd,
             timeout,
@@ -268,6 +272,7 @@ async fn main() -> Result<()> {
                 timeout: Duration::from_secs(timeout.unwrap_or(cfg.timeout_secs)),
                 model,
                 agent_id,
+                effort,
                 extra_args: extra,
                 env: BTreeMap::new(),
             };
@@ -335,6 +340,7 @@ async fn main() -> Result<()> {
                 timeout: Duration::from_secs(timeout.unwrap_or(cfg.timeout_secs)),
                 model: None,
                 agent_id: None,
+                effort: None,
                 extra_args: vec![],
                 env: BTreeMap::new(),
             };

@@ -88,7 +88,7 @@ impl AgentSpec {
     /// Build argv and optional stdin payload for a non-interactive prompt run.
     #[allow(dead_code)]
     pub fn build_run_invocation(&self, prompt: &str, extra_args: &[String]) -> (Vec<String>, Option<String>) {
-        self.build_run_invocation_with_selection(prompt, None, None, extra_args)
+        self.build_run_invocation_with_selection(prompt, None, None, None, extra_args)
     }
 
     /// Build argv and optional stdin payload with an optional model or sub-agent selection.
@@ -97,6 +97,7 @@ impl AgentSpec {
         prompt: &str,
         model: Option<&str>,
         agent_id: Option<&str>,
+        effort: Option<&str>,
         extra_args: &[String],
     ) -> (Vec<String>, Option<String>) {
         let mut argv = Vec::new();
@@ -123,6 +124,16 @@ impl AgentSpec {
         {
             argv.push(flag.clone());
             argv.push(m.to_string());
+        }
+
+        if let Some(eff) = effort {
+            if self.command == "codex" {
+                argv.push("-c".to_string());
+                argv.push(format!("model_reasoning_effort=\"{eff}\""));
+            } else if self.command == "agy" {
+                argv.push("--effort".to_string());
+                argv.push(eff.to_string());
+            }
         }
 
         if let Some(aid) = agent_id
@@ -384,11 +395,11 @@ mod tests {
         assert_eq!(argv, vec!["exec", "--skip-git-repo-check", "fix bug"]);
         assert!(stdin.is_none());
 
-        let (argv_model, _) = codex.build_run_invocation_with_selection("fix bug", Some("gpt-5.5"), None, &[]);
-        assert_eq!(argv_model, vec!["exec", "--skip-git-repo-check", "-m", "gpt-5.5", "fix bug"]);
+        let (argv_model, _) = codex.build_run_invocation_with_selection("fix bug", Some("gpt-5.5"), None, Some("high"), &[]);
+        assert_eq!(argv_model, vec!["exec", "--skip-git-repo-check", "-m", "gpt-5.5", "-c", "model_reasoning_effort=\"high\"", "fix bug"]);
 
         let agy = presets.get("agy").unwrap();
-        let (argv_agy, _) = agy.build_run_invocation_with_selection("hi", Some("gemini-helium-high"), None, &[]);
+        let (argv_agy, _) = agy.build_run_invocation_with_selection("hi", Some("gemini-helium-high"), None, None, &[]);
         assert_eq!(argv_agy, vec!["--model", "gemini-helium-high", "-p", "hi"]);
     }
 

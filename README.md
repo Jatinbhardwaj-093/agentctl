@@ -70,7 +70,8 @@ Clean Antigravity-style unified chat: no cluttered top tabs, continuous shared c
 
 | Command / Key | Action |
 |---|---|
-| `/agent` (`Ctrl+P` / `F2`) | Open searchable picker of all discovered providers, models & sub-agents |
+| `/agent` (`Ctrl+P` / `F2`) | Open searchable picker (`←`/`→` switches model effort tier inline) |
+| `/effort [level]` (`Shift+Tab`) | Adjust reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`) |
 | `/theme` (`Ctrl+T` / `F3`) | Live-preview theme picker (persisted in `agents.toml`) |
 | `/status` | Show active provider, model, theme, and context stats |
 | `/doctor` | Check config path and detected provider CLIs |

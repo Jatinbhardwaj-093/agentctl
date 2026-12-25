@@ -16,6 +16,7 @@ pub struct RunOptions {
     pub timeout: Duration,
     pub model: Option<String>,
     pub agent_id: Option<String>,
+    pub effort: Option<String>,
     pub extra_args: Vec<String>,
     pub env: BTreeMap<String, String>,
 }
@@ -27,6 +28,7 @@ impl Default for RunOptions {
             timeout: Duration::from_secs(300),
             model: None,
             agent_id: None,
+            effort: None,
             extra_args: Vec::new(),
             env: BTreeMap::new(),
         }
@@ -65,6 +67,7 @@ pub async fn run_agent(
         prompt,
         opts.model.as_deref(),
         opts.agent_id.as_deref(),
+        opts.effort.as_deref(),
         &opts.extra_args,
     );
 

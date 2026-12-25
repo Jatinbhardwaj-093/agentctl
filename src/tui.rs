@@ -43,6 +43,10 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
         desc: "Switch provider / model / agent (keeps context)",
     },
     SlashCmd {
+        cmd: "/effort",
+        desc: "Switch reasoning effort (low / medium / high / xhigh)",
+    },
+    SlashCmd {
         cmd: "/theme",
         desc: "Switch TUI theme (includes native terminal theme)",
     },
@@ -194,6 +198,9 @@ impl AppState {
                 kind: EntryKind::Default,
                 available: false,
                 source: None,
+                efforts: vec![],
+                effort_models: BTreeMap::new(),
+                selected_effort: None,
             });
 
         Self {
@@ -460,13 +467,17 @@ impl AppState {
 
     fn apply_catalog(&mut self, new_catalog: Vec<CatalogEntry>) {
         self.catalog_refreshing = false;
+        let prev_effort = self.active.selected_effort.clone();
         self.catalog = new_catalog;
 
-        if let Some(updated) = self.catalog.iter().find(|e| {
+        if let Some(updated) = self.catalog.iter_mut().find(|e| {
             e.provider == self.active.provider
                 && e.id == self.active.id
                 && e.kind == self.active.kind
         }) {
+            if let Some(eff) = prev_effort.as_deref() {
+                updated.set_effort(eff);
+            }
             self.active = updated.clone();
         } else if !self.active.available
             && let Some(first_ready) = self.catalog.iter().find(|e| e.available)
@@ -816,11 +827,8 @@ fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<A
     let contextual_prompt = build_contextual_prompt(&app.messages, &prompt, MAX_CONTEXT_CHARS);
     let model = app.active.model_arg().map(|s| s.to_string());
     let agent_id = app.active.agent_arg().map(|s| s.to_string());
-    let model_label = if app.active.kind == EntryKind::Agent {
-        format!("@{}", app.active.label)
-    } else {
-        app.active.label.clone()
-    };
+    let effort = app.active.effort_arg().map(|s| s.to_string());
+    let model_label = app.active.display_model_name();
 
     app.messages.push(ChatMessage {
         role: MsgRole::User,
@@ -863,6 +871,7 @@ fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<A
             timeout,
             model,
             agent_id,
+            effort,
             ..Default::default()
         };
         if let Err(err) =
@@ -931,6 +940,40 @@ fn handle_submit(
                     }
                 }
                 app.open_agent_picker(arg);
+                return Ok(false);
+            }
+            "/effort" => {
+                if app.active.efforts.len() <= 1 {
+                    app.set_toast(format!(
+                        "'{}' has no selectable effort levels",
+                        app.active.label
+                    ));
+                    return Ok(false);
+                }
+                if arg.is_empty() {
+                    if let Some(new_eff) = app.active.cycle_effort(1).map(|s| s.to_string()) {
+                        if let Some(cat) = app.catalog.iter_mut().find(|e| {
+                            e.provider == app.active.provider && e.id == app.active.id
+                        }) {
+                            cat.set_effort(&new_eff);
+                        }
+                        app.set_toast(format!("Effort: {} -> {new_eff}", app.active.label));
+                    }
+                } else if app.active.set_effort(arg) {
+                    let new_eff = app.active.selected_effort.clone().unwrap_or_default();
+                    if let Some(cat) = app.catalog.iter_mut().find(|e| {
+                        e.provider == app.active.provider && e.id == app.active.id
+                    }) {
+                        cat.set_effort(&new_eff);
+                    }
+                    app.set_toast(format!("Effort: {} -> {new_eff}", app.active.label));
+                } else {
+                    app.set_toast(format!(
+                        "Available efforts for {}: {}",
+                        app.active.label,
+                        app.active.efforts.join(", ")
+                    ));
+                }
                 return Ok(false);
             }
             "/theme" | "/themes" => {
@@ -1137,6 +1180,18 @@ fn handle_key(
         KeyCode::F(1) => app.overlay = Overlay::Help,
         KeyCode::F(2) => app.open_agent_picker(""),
         KeyCode::F(3) => app.open_theme_picker(),
+        KeyCode::BackTab => {
+            if let Some(new_eff) = app.active.cycle_effort(1).map(|s| s.to_string()) {
+                if let Some(cat) = app.catalog.iter_mut().find(|e| {
+                    e.provider == app.active.provider && e.id == app.active.id
+                }) {
+                    cat.set_effort(&new_eff);
+                }
+                app.set_toast(format!("Effort: {} -> {new_eff}", app.active.label));
+            } else {
+                app.set_toast(format!("'{}' has fixed effort", app.active.label));
+            }
+        }
         KeyCode::Char('p') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.open_agent_picker("");
         }
@@ -1262,6 +1317,28 @@ fn handle_picker_key(
         KeyCode::Char('r') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.catalog_refreshing = true;
             spawn_catalog_refresh(app.config.clone(), tx.clone());
+        }
+        KeyCode::Left => {
+            if let Some(&cat_idx) = filtered.get(app.picker_selected)
+                && let Some(new_eff) = app.catalog[cat_idx].cycle_effort(-1).map(|s| s.to_string())
+            {
+                let p = app.catalog[cat_idx].provider.clone();
+                let id = app.catalog[cat_idx].id.clone();
+                if app.active.provider == p && app.active.id == id {
+                    app.active.set_effort(&new_eff);
+                }
+            }
+        }
+        KeyCode::Right => {
+            if let Some(&cat_idx) = filtered.get(app.picker_selected)
+                && let Some(new_eff) = app.catalog[cat_idx].cycle_effort(1).map(|s| s.to_string())
+            {
+                let p = app.catalog[cat_idx].provider.clone();
+                let id = app.catalog[cat_idx].id.clone();
+                if app.active.provider == p && app.active.id == id {
+                    app.active.set_effort(&new_eff);
+                }
+            }
         }
         KeyCode::Enter => {
             if let Some(&cat_idx) = filtered.get(app.picker_selected) {
@@ -1998,6 +2075,8 @@ fn draw_footer(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
     let line = Line::from(vec![
         Span::styled(" /agent", k),
         Span::styled(" switch  ", d),
+        Span::styled("Shift+Tab", k),
+        Span::styled(" effort  ", d),
         Span::styled("/theme", k),
         Span::styled(" theme  ", d),
         Span::styled("/new", k),
@@ -2024,7 +2103,7 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let title_suffix = if app.catalog_refreshing {
         format!(" {} refreshing... ", SPINNER[app.tick_count % SPINNER.len()])
     } else {
-        " Ctrl+R refresh · Esc close ".to_string()
+        " ←/→ effort · Enter select · Ctrl+R refresh · Esc close ".to_string()
     };
 
     let outer = Block::default()
@@ -2142,7 +2221,7 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
                         t.text
                     };
 
-                    rendered.push(Line::from(vec![
+                    let mut spans = vec![
                         Span::styled(format!("   {marker}"), Style::default().fg(t.green).bg(bg)),
                         Span::styled(kind_tag, Style::default().fg(t.lavender).bg(bg)),
                         Span::styled(
@@ -2153,8 +2232,38 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
                                 Modifier::empty()
                             }),
                         ),
-                        Span::styled(id_hint, Style::default().fg(t.muted).bg(bg)),
-                    ]));
+                    ];
+
+                    if !entry.efforts.is_empty() {
+                        if is_cursor {
+                            spans.push(Span::styled("  ◂ ", Style::default().fg(t.muted).bg(bg)));
+                            for (ei, eff) in entry.efforts.iter().enumerate() {
+                                if ei > 0 {
+                                    spans.push(Span::styled(" ", Style::default().bg(bg)));
+                                }
+                                let is_eff = entry.selected_effort.as_deref() == Some(eff.as_str());
+                                let eff_style = if is_eff {
+                                    Style::default()
+                                        .fg(t.accent)
+                                        .bg(t.bg_surface)
+                                        .add_modifier(Modifier::BOLD)
+                                } else {
+                                    Style::default().fg(t.muted).bg(bg)
+                                };
+                                spans.push(Span::styled(format!(" {eff} "), eff_style));
+                            }
+                            spans.push(Span::styled(" ▸", Style::default().fg(t.muted).bg(bg)));
+                        } else if let Some(eff) = &entry.selected_effort {
+                            spans.push(Span::styled(
+                                format!("  [{eff}]"),
+                                Style::default().fg(t.text_dim).bg(bg),
+                            ));
+                        }
+                    } else if !id_hint.is_empty() {
+                        spans.push(Span::styled(id_hint, Style::default().fg(t.muted).bg(bg)));
+                    }
+
+                    rendered.push(Line::from(spans));
                 }
             }
         }
@@ -2277,7 +2386,8 @@ fn draw_help_modal(f: &mut ratatui::Frame, t: &Theme, area: Rect) {
     let k = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
     let d = Style::default().fg(t.text);
     let rows = vec![
-        Line::from(vec![Span::styled("  /agent (Ctrl+P)   ", k), Span::styled("Search & switch provider / model", d)]),
+        Line::from(vec![Span::styled("  /agent (Ctrl+P)   ", k), Span::styled("Search & switch model (←/→ effort)", d)]),
+        Line::from(vec![Span::styled("  /effort (Sh+Tab)  ", k), Span::styled("Adjust reasoning effort for active model", d)]),
         Line::from(vec![Span::styled("  /theme (Ctrl+T)   ", k), Span::styled("Pick theme w/ live preview (incl. native)", d)]),
         Line::from(vec![Span::styled("  /status           ", k), Span::styled("Show active model, theme & context stats", d)]),
         Line::from(vec![Span::styled("  /doctor           ", k), Span::styled("Check config & detected provider CLIs", d)]),

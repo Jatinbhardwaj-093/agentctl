@@ -5,6 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 use tokio::process::Command;
 
+const EFFORT_ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh", "max", "ultra"];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryKind {
@@ -14,6 +16,8 @@ pub enum EntryKind {
 }
 
 /// A selectable provider + model/agent combination shown in `/agent`.
+/// Effort variants (low / medium / high / xhigh / max / ultra) are grouped
+/// onto the base model so users adjust effort as a switcher, not separate rows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CatalogEntry {
     pub provider: String,
@@ -23,23 +27,59 @@ pub struct CatalogEntry {
     pub available: bool,
     #[serde(default)]
     pub source: Option<String>,
+    /// Ordered reasoning effort levels supported by this model.
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    /// Optional mapping from effort level -> exact CLI model slug (used by `agy`).
+    #[serde(default)]
+    pub effort_models: BTreeMap<String, String>,
+    /// Currently selected effort level.
+    #[serde(default)]
+    pub selected_effort: Option<String>,
 }
 
 impl CatalogEntry {
     pub fn display_title(&self) -> String {
-        match (&self.id, &self.kind) {
+        let base = match (&self.id, &self.kind) {
             (None, _) => format!("{} · default", self.provider),
             (Some(_), EntryKind::Agent) => format!("{} · @{}", self.provider, self.label),
             (Some(_), _) => format!("{} · {}", self.provider, self.label),
+        };
+        if let Some(eff) = &self.selected_effort
+            && !self.efforts.is_empty()
+        {
+            format!("{base} [{eff}]")
+        } else {
+            base
         }
     }
 
-    pub fn model_arg(&self) -> Option<&str> {
-        if self.kind == EntryKind::Model {
-            self.id.as_deref()
+    pub fn display_model_name(&self) -> String {
+        let base = if self.kind == EntryKind::Agent {
+            format!("@{}", self.label)
         } else {
-            None
+            self.label.clone()
+        };
+        if let Some(eff) = &self.selected_effort
+            && !self.efforts.is_empty()
+        {
+            format!("{base} [{eff}]")
+        } else {
+            base
         }
+    }
+
+    /// CLI model slug to pass to `--model` / `-m` (resolving effort variant slug if present).
+    pub fn model_arg(&self) -> Option<&str> {
+        if self.kind != EntryKind::Model {
+            return None;
+        }
+        if let Some(eff) = &self.selected_effort
+            && let Some(slug) = self.effort_models.get(eff)
+        {
+            return Some(slug.as_str());
+        }
+        self.id.as_deref()
     }
 
     pub fn agent_arg(&self) -> Option<&str> {
@@ -48,6 +88,40 @@ impl CatalogEntry {
         } else {
             None
         }
+    }
+
+    /// Effort value to pass via provider effort flag/config when effort is NOT encoded in model slug.
+    pub fn effort_arg(&self) -> Option<&str> {
+        if !self.effort_models.is_empty() || self.efforts.is_empty() {
+            return None;
+        }
+        self.selected_effort.as_deref()
+    }
+
+    /// Step to next/previous reasoning effort level; returns the new level if changed.
+    pub fn cycle_effort(&mut self, delta: isize) -> Option<&str> {
+        if self.efforts.len() <= 1 {
+            return None;
+        }
+        let len = self.efforts.len() as isize;
+        let cur = self
+            .selected_effort
+            .as_deref()
+            .and_then(|e| self.efforts.iter().position(|x| x == e))
+            .unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.selected_effort = Some(self.efforts[next].clone());
+        self.selected_effort.as_deref()
+    }
+
+    /// Set a specific effort level if supported by this model.
+    pub fn set_effort(&mut self, level: &str) -> bool {
+        let q = level.trim().to_lowercase();
+        if let Some(found) = self.efforts.iter().find(|e| e.to_lowercase() == q) {
+            self.selected_effort = Some(found.clone());
+            return true;
+        }
+        false
     }
 
     pub fn matches(&self, query: &str) -> bool {
@@ -62,8 +136,101 @@ impl CatalogEntry {
                     .id
                     .as_deref()
                     .is_some_and(|i| i.to_lowercase().contains(term))
+                || self.efforts.iter().any(|e| e.contains(term))
         })
     }
+}
+
+fn effort_rank(effort: &str) -> usize {
+    EFFORT_ORDER
+        .iter()
+        .position(|&e| e == effort)
+        .unwrap_or(EFFORT_ORDER.len())
+}
+
+fn default_effort(efforts: &[String]) -> Option<String> {
+    if efforts.is_empty() {
+        return None;
+    }
+    for pref in ["medium", "high", "low"] {
+        if let Some(found) = efforts.iter().find(|e| e.as_str() == pref) {
+            return Some(found.clone());
+        }
+    }
+    efforts.first().cloned()
+}
+
+/// Extract `(base_id, base_label, effort)` if a model ID/label encodes an effort tier suffix.
+fn split_effort_variant(id: &str, label: &str) -> Option<(String, String, String)> {
+    let lower_id = id.to_lowercase();
+    for &eff in EFFORT_ORDER {
+        let suffix = format!("-{eff}");
+        if lower_id.ends_with(&suffix) && id.len() > suffix.len() {
+            let base_id = id[..id.len() - suffix.len()].to_string();
+            let base_label = strip_paren_effort(label, eff);
+            return Some((base_id, base_label, eff.to_string()));
+        }
+    }
+    None
+}
+
+fn strip_paren_effort(label: &str, eff: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(open) = trimmed.rfind('(')
+        && trimmed.ends_with(')')
+    {
+        let inside = trimmed[open + 1..trimmed.len() - 1].trim().to_lowercase();
+        if inside == eff {
+            return trimmed[..open].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Collapse effort-suffixed sibling models (e.g. `gemini-helium-{low,medium,high,xhigh}`)
+/// into a single model entry with an effort switcher.
+pub fn collapse_effort_variants(entries: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
+    let mut out: Vec<CatalogEntry> = Vec::new();
+    let mut group_idx: BTreeMap<(String, String), usize> = BTreeMap::new();
+
+    for entry in entries {
+        if entry.kind == EntryKind::Model
+            && entry.efforts.is_empty()
+            && let Some(full_id) = entry.id.as_deref()
+            && let Some((base_id, base_label, eff)) = split_effort_variant(full_id, &entry.label)
+        {
+            let key = (entry.provider.clone(), base_id.clone());
+            if let Some(&pos) = group_idx.get(&key) {
+                let target = &mut out[pos];
+                if !target.efforts.contains(&eff) {
+                    target.efforts.push(eff.clone());
+                    target.efforts.sort_by_key(|e| effort_rank(e));
+                }
+                target.effort_models.insert(eff, full_id.to_string());
+                target.selected_effort = default_effort(&target.efforts);
+            } else {
+                let mut effort_models = BTreeMap::new();
+                effort_models.insert(eff.clone(), full_id.to_string());
+                let pos = out.len();
+                group_idx.insert(key, pos);
+                out.push(CatalogEntry {
+                    provider: entry.provider,
+                    id: Some(base_id),
+                    label: base_label,
+                    kind: EntryKind::Model,
+                    available: entry.available,
+                    source: entry.source,
+                    efforts: vec![eff.clone()],
+                    effort_models,
+                    selected_effort: Some(eff),
+                });
+            }
+            continue;
+        }
+        out.push(entry);
+    }
+
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -104,7 +271,6 @@ pub fn load_instant_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
     let cache = load_cache();
     let mut all = Vec::new();
 
-    // Order: available providers first, then unavailable providers.
     let mut ready = Vec::new();
     let mut missing = Vec::new();
     for (name, spec) in &config.agents {
@@ -119,7 +285,6 @@ pub fn load_instant_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
         let available = spec.is_available();
         let mut items = Vec::new();
 
-        // Always allow user-configured static models first.
         for m in &spec.models {
             items.push(CatalogEntry {
                 provider: name.clone(),
@@ -128,10 +293,12 @@ pub fn load_instant_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
                 kind: EntryKind::Model,
                 available,
                 source: Some("config".into()),
+                efforts: vec![],
+                effort_models: BTreeMap::new(),
+                selected_effort: None,
             });
         }
 
-        // Instant local discovery for Codex from `~/.codex/models_cache.json`.
         if name == "codex" || spec.command == "codex" {
             let codex_items = discover_codex_cache(name, available);
             if !codex_items.is_empty() {
@@ -139,7 +306,6 @@ pub fn load_instant_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
             }
         }
 
-        // Cached dynamic discovery (from prior `agy models`, `ollama list`, etc.).
         if items.is_empty()
             && let Some(cached) = cache.provider_items.get(name)
         {
@@ -149,7 +315,6 @@ pub fn load_instant_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
             }
         }
 
-        // Built-in sensible aliases when provider has no dynamic cache yet.
         if items.is_empty() && (name == "claude" || spec.command == "claude") {
             for (slug, label) in [
                 ("sonnet", "Claude Sonnet"),
@@ -163,6 +328,9 @@ pub fn load_instant_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
                     kind: EntryKind::Model,
                     available,
                     source: Some("alias".into()),
+                    efforts: vec![],
+                    effort_models: BTreeMap::new(),
+                    selected_effort: None,
                 });
             }
         }
@@ -179,11 +347,13 @@ pub fn load_instant_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
                     kind: EntryKind::Model,
                     available,
                     source: Some("alias".into()),
+                    efforts: vec![],
+                    effort_models: BTreeMap::new(),
+                    selected_effort: None,
                 });
             }
         }
 
-        // Ensure every provider always has at least a `default` entry.
         if items.is_empty() {
             items.push(CatalogEntry {
                 provider: name.clone(),
@@ -192,35 +362,37 @@ pub fn load_instant_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
                 kind: EntryKind::Default,
                 available,
                 source: Some("default".into()),
+                efforts: vec![],
+                effort_models: BTreeMap::new(),
+                selected_effort: None,
             });
-        } else {
-            // Also offer an explicit Default option for providers that allow omitting --model.
-            if !items.iter().any(|e| e.kind == EntryKind::Default)
-                && name != "agy"
-                && name != "codex"
-            {
-                items.insert(
-                    0,
-                    CatalogEntry {
-                        provider: name.clone(),
-                        id: None,
-                        label: "Default".into(),
-                        kind: EntryKind::Default,
-                        available,
-                        source: Some("default".into()),
-                    },
-                );
-            }
+        } else if !items.iter().any(|e| e.kind == EntryKind::Default)
+            && name != "agy"
+            && name != "codex"
+        {
+            items.insert(
+                0,
+                CatalogEntry {
+                    provider: name.clone(),
+                    id: None,
+                    label: "Default".into(),
+                    kind: EntryKind::Default,
+                    available,
+                    source: Some("default".into()),
+                    efforts: vec![],
+                    effort_models: BTreeMap::new(),
+                    selected_effort: None,
+                },
+            );
         }
 
-        all.extend(items);
+        all.extend(collapse_effort_variants(items));
     }
 
     all
 }
 
-/// Asynchronously query installed provider CLIs (`agy models`, `agy agents`, `ollama list`,
-/// `~/.codex/models_cache.json`) and persist results to cache.
+/// Asynchronously query installed provider CLIs and persist results to cache.
 pub async fn refresh_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
     let mut cache = load_cache();
 
@@ -233,7 +405,9 @@ pub async fn refresh_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
             found.extend(discover_agy_models(name, &spec.command).await);
             found.extend(discover_agy_agents(name, &spec.command).await);
             if !found.is_empty() {
-                cache.provider_items.insert(name.clone(), found);
+                cache
+                    .provider_items
+                    .insert(name.clone(), collapse_effort_variants(found));
             }
         } else if name == "ollama" || spec.command == "ollama" {
             let found = discover_ollama_models(name, &spec.command).await;
@@ -252,7 +426,7 @@ pub async fn refresh_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
     load_instant_catalog(config)
 }
 
-/// Parse `~/.codex/models_cache.json` written by Codex CLI login.
+/// Parse `~/.codex/models_cache.json` written by Codex CLI login, including reasoning efforts.
 fn discover_codex_cache(provider: &str, available: bool) -> Vec<CatalogEntry> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
@@ -282,6 +456,20 @@ fn discover_codex_cache(provider: &str, available: bool) -> Vec<CatalogEntry> {
             .and_then(|v| v.as_str())
             .unwrap_or(slug)
             .to_string();
+
+        let mut efforts: Vec<String> = m
+            .get("supported_reasoning_levels")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|r| r.get("effort").and_then(|e| e.as_str()).map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        efforts.sort_by_key(|e| effort_rank(e));
+        efforts.dedup();
+        let selected_effort = default_effort(&efforts);
+
         out.push(CatalogEntry {
             provider: provider.to_string(),
             id: Some(slug.to_string()),
@@ -289,6 +477,9 @@ fn discover_codex_cache(provider: &str, available: bool) -> Vec<CatalogEntry> {
             kind: EntryKind::Model,
             available,
             source: Some("codex-cache".into()),
+            efforts,
+            effort_models: BTreeMap::new(),
+            selected_effort,
         });
     }
     out
@@ -339,11 +530,9 @@ async fn discover_ollama_models(provider: &str, cmd: &str) -> Vec<CatalogEntry> 
     parse_ollama_list(provider, &String::from_utf8_lossy(&output.stdout))
 }
 
-/// Strip ANSI escape codes and spinner `\r` prefixes from CLI stdout.
 fn clean_terminal_lines(raw: &str) -> Vec<String> {
     let mut cleaned = Vec::new();
     for line in raw.split('\n') {
-        // After the last carriage return lies the final rendered text.
         let after_cr = line.rsplit('\r').next().unwrap_or(line);
         let no_ansi = strip_ansi(after_cr);
         let trimmed = no_ansi.trim();
@@ -399,9 +588,12 @@ pub fn parse_agy_models(provider: &str, stdout: &str) -> Vec<CatalogEntry> {
             kind: EntryKind::Model,
             available: true,
             source: Some("agy models".into()),
+            efforts: vec![],
+            effort_models: BTreeMap::new(),
+            selected_effort: None,
         });
     }
-    out
+    collapse_effort_variants(out)
 }
 
 pub fn parse_agy_agents(provider: &str, stdout: &str) -> Vec<CatalogEntry> {
@@ -429,6 +621,9 @@ pub fn parse_agy_agents(provider: &str, stdout: &str) -> Vec<CatalogEntry> {
             kind: EntryKind::Agent,
             available: true,
             source: Some("agy agents".into()),
+            efforts: vec![],
+            effort_models: BTreeMap::new(),
+            selected_effort: None,
         });
     }
     out
@@ -453,6 +648,9 @@ pub fn parse_ollama_list(provider: &str, stdout: &str) -> Vec<CatalogEntry> {
             kind: EntryKind::Model,
             available: true,
             source: Some("ollama list".into()),
+            efforts: vec![],
+            effort_models: BTreeMap::new(),
+            selected_effort: None,
         });
     }
     out
@@ -463,13 +661,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_agy_models_with_spinner_prefix() {
-        let raw = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-helium-high        Gemini Helium (High)\ngemini-4-hydrogen-medium  Gemini Hydrogen (Medium)\n";
-        let parsed = parse_agy_models("agy", raw);
+    fn collapses_agy_effort_variants_into_single_model() {
+        let raw = concat!(
+            "\r⠋ Fetching available models...\rgemini-helium-high        Gemini Helium (High)\n",
+            "gemini-helium-xhigh       Gemini Helium (XHigh)\n",
+            "gemini-helium-medium      Gemini Helium (Medium)\n",
+            "gemini-helium-low         Gemini Helium (Low)\n",
+            "gemini-4-hydrogen-high    Gemini Hydrogen (High)\n",
+            "gemini-4-hydrogen-low     Gemini Hydrogen (Low)\n",
+        );
+        let mut parsed = parse_agy_models("agy", raw);
         assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].id.as_deref(), Some("gemini-helium-high"));
-        assert_eq!(parsed[0].label, "Gemini Helium (High)");
-        assert_eq!(parsed[1].id.as_deref(), Some("gemini-4-hydrogen-medium"));
+        assert_eq!(parsed[0].label, "Gemini Helium");
+        assert_eq!(parsed[0].efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(parsed[0].selected_effort.as_deref(), Some("medium"));
+        assert_eq!(parsed[0].model_arg(), Some("gemini-helium-medium"));
+
+        parsed[0].cycle_effort(1);
+        assert_eq!(parsed[0].selected_effort.as_deref(), Some("high"));
+        assert_eq!(parsed[0].model_arg(), Some("gemini-helium-high"));
+        assert!(parsed[0].effort_arg().is_none());
     }
 
     #[test]
