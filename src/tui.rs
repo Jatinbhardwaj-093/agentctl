@@ -153,11 +153,7 @@ enum AppEvent {
 }
 
 enum PickerRow {
-    Header {
-        provider: String,
-        available: bool,
-        count: usize,
-    },
+    Header { provider: String },
     Item(usize),
 }
 
@@ -506,25 +502,21 @@ impl AppState {
 
     fn build_picker_rows(&self) -> Vec<PickerRow> {
         let indices = self.filtered_catalog_indices();
-        let mut groups: Vec<(String, bool, Vec<usize>)> = Vec::new();
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         for idx in indices {
             let entry = &self.catalog[idx];
             if let Some(last) = groups.last_mut()
                 && last.0 == entry.provider
             {
-                last.2.push(idx);
+                last.1.push(idx);
             } else {
-                groups.push((entry.provider.clone(), entry.available, vec![idx]));
+                groups.push((entry.provider.clone(), vec![idx]));
             }
         }
 
         let mut rows = Vec::new();
-        for (provider, available, items) in groups {
-            rows.push(PickerRow::Header {
-                provider,
-                available,
-                count: items.len(),
-            });
+        for (provider, items) in groups {
+            rows.push(PickerRow::Header { provider });
             for idx in items {
                 rows.push(PickerRow::Item(idx));
             }
@@ -2238,26 +2230,87 @@ fn draw_footer(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
         t.muted
     };
 
-    let mut left_text = app.active.display_title();
+    let mut left_spans = vec![
+        Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
+        Span::styled(app.active.display_title(), Style::default().fg(t.text_dim)),
+    ];
+    let mut left_len = 2 + app.active.display_title().chars().count();
+
+    if !app.active.efforts.is_empty() {
+        let meter = effort_meter_spans(&app.active, t, Color::Reset, true);
+        left_len += 2 + meter.iter().map(|s| s.content.chars().count()).sum::<usize>();
+        left_spans.push(Span::raw("  "));
+        left_spans.extend(meter);
+    }
+
     let turns = app.context_turns();
     if turns > 0 {
-        left_text.push_str(&format!(" · {turns}"));
+        let tag = format!(" · {turns}");
+        left_len += tag.chars().count();
+        left_spans.push(Span::styled(tag, Style::default().fg(t.muted)));
     }
     if app.catalog_refreshing {
-        left_text.push_str(&format!("  {}", SPINNER[app.tick_count % SPINNER.len()]));
+        let sync = format!("  {}", SPINNER[app.tick_count % SPINNER.len()]);
+        left_len += sync.chars().count();
+        left_spans.push(Span::styled(sync, Style::default().fg(t.muted)));
     }
 
     let right_text = "/help ";
-    let used = 2 + left_text.chars().count() + right_text.chars().count();
+    let used = left_len + right_text.chars().count();
     let pad = (area.width as usize).saturating_sub(used);
 
-    let line = Line::from(vec![
-        Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
-        Span::styled(left_text, Style::default().fg(t.text_dim)),
-        Span::raw(" ".repeat(pad)),
-        Span::styled(right_text, Style::default().fg(t.muted)),
-    ]);
-    f.render_widget(Paragraph::new(line), area);
+    left_spans.push(Span::raw(" ".repeat(pad)));
+    left_spans.push(Span::styled(right_text, Style::default().fg(t.muted)));
+    f.render_widget(Paragraph::new(Line::from(left_spans)), area);
+}
+
+/// Render a progressive line-dot reasoning effort gauge (e.g. `●─●─○─○ medium`).
+fn effort_meter_spans(
+    entry: &CatalogEntry,
+    t: &Theme,
+    bg: Color,
+    show_label: bool,
+) -> Vec<Span<'static>> {
+    if entry.efforts.is_empty() {
+        return Vec::new();
+    }
+    let active_idx = entry
+        .selected_effort
+        .as_deref()
+        .and_then(|e| entry.efforts.iter().position(|x| x == e))
+        .unwrap_or(0);
+    let active_name = entry
+        .efforts
+        .get(active_idx)
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let fill_color = match active_name {
+        "none" | "low" => t.green,
+        "medium" => t.accent,
+        "high" | "xhigh" => t.amber,
+        _ => t.red,
+    };
+
+    let mut spans = Vec::new();
+    for i in 0..entry.efforts.len() {
+        if i > 0 {
+            let line_color = if i <= active_idx { fill_color } else { t.muted };
+            spans.push(Span::styled("─", Style::default().fg(line_color).bg(bg)));
+        }
+        let (glyph, color) = if i <= active_idx {
+            ("●", fill_color)
+        } else {
+            ("○", t.muted)
+        };
+        spans.push(Span::styled(glyph, Style::default().fg(color).bg(bg)));
+    }
+    if show_label && !active_name.is_empty() {
+        spans.push(Span::styled(
+            format!(" {active_name}"),
+            Style::default().fg(fill_color).bg(bg),
+        ));
+    }
+    spans
 }
 
 fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
@@ -2336,25 +2389,14 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
 
         for row in rows {
             match row {
-                PickerRow::Header {
-                    provider,
-                    available,
-                    count,
-                } => {
-                    let dot = if available { "●" } else { "○" };
-                    let color = if available { t.green } else { t.muted };
-                    let status = if available { "ready" } else { "not installed" };
+                PickerRow::Header { provider } => {
                     rendered.push(Line::from(vec![
-                        Span::styled(format!(" {dot} "), Style::default().fg(color)),
+                        Span::styled(" ● ", Style::default().fg(t.green)),
                         Span::styled(
                             provider,
                             Style::default()
-                                .fg(if available { t.text_strong } else { t.muted })
+                                .fg(t.text_strong)
                                 .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("  ({count} · {status})"),
-                            Style::default().fg(t.muted),
                         ),
                     ]));
                 }
@@ -2388,11 +2430,12 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
                         t.text
                     };
 
+                    let label_str = format!("{:<20}", entry.label);
                     let mut spans = vec![
                         Span::styled(format!("   {marker}"), Style::default().fg(t.green).bg(bg)),
                         Span::styled(kind_tag, Style::default().fg(t.lavender).bg(bg)),
                         Span::styled(
-                            entry.label.clone(),
+                            label_str,
                             Style::default().fg(fg).bg(bg).add_modifier(if is_cursor {
                                 Modifier::BOLD
                             } else {
@@ -2402,30 +2445,8 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
                     ];
 
                     if !entry.efforts.is_empty() {
-                        if is_cursor {
-                            spans.push(Span::styled("  ◂ ", Style::default().fg(t.muted).bg(bg)));
-                            for (ei, eff) in entry.efforts.iter().enumerate() {
-                                if ei > 0 {
-                                    spans.push(Span::styled(" ", Style::default().bg(bg)));
-                                }
-                                let is_eff = entry.selected_effort.as_deref() == Some(eff.as_str());
-                                let eff_style = if is_eff {
-                                    Style::default()
-                                        .fg(t.accent)
-                                        .bg(t.bg_surface)
-                                        .add_modifier(Modifier::BOLD)
-                                } else {
-                                    Style::default().fg(t.muted).bg(bg)
-                                };
-                                spans.push(Span::styled(format!(" {eff} "), eff_style));
-                            }
-                            spans.push(Span::styled(" ▸", Style::default().fg(t.muted).bg(bg)));
-                        } else if let Some(eff) = &entry.selected_effort {
-                            spans.push(Span::styled(
-                                format!("  [{eff}]"),
-                                Style::default().fg(t.text_dim).bg(bg),
-                            ));
-                        }
+                        spans.push(Span::styled("  ", Style::default().bg(bg)));
+                        spans.extend(effort_meter_spans(entry, t, bg, true));
                     } else if !id_hint.is_empty() {
                         spans.push(Span::styled(id_hint, Style::default().fg(t.muted).bg(bg)));
                     }

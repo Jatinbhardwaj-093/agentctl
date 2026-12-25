@@ -40,17 +40,10 @@ pub struct CatalogEntry {
 
 impl CatalogEntry {
     pub fn display_title(&self) -> String {
-        let base = match (&self.id, &self.kind) {
+        match (&self.id, &self.kind) {
             (None, _) => format!("{} · default", self.provider),
             (Some(_), EntryKind::Agent) => format!("{} · @{}", self.provider, self.label),
             (Some(_), _) => format!("{} · {}", self.provider, self.label),
-        };
-        if let Some(eff) = &self.selected_effort
-            && !self.efforts.is_empty()
-        {
-            format!("{base} [{eff}]")
-        } else {
-            base
         }
     }
 
@@ -266,23 +259,63 @@ fn save_cache(cache: &CatalogCache) {
     }
 }
 
-/// Build an immediate catalog using local cache, `~/.codex/models_cache.json`, and static config.
+/// Check whether a provider binary is both installed AND appears logged in.
+fn is_provider_logged_in(name: &str, spec: &crate::config::AgentSpec, cache: &CatalogCache) -> bool {
+    if !spec.is_available() {
+        return false;
+    }
+    let home = dirs::home_dir();
+    match name {
+        "codex" => {
+            if std::env::var("OPENAI_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+                return true;
+            }
+            home.as_ref()
+                .map(|h| h.join(".codex").join("auth.json").is_file())
+                .unwrap_or(false)
+        }
+        "claude" => {
+            if std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+                return true;
+            }
+            home.as_ref()
+                .map(|h| h.join(".claude.json").is_file() || h.join(".claude").join(".credentials.json").is_file())
+                .unwrap_or(false)
+        }
+        "gemini" => {
+            if std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty()) {
+                return true;
+            }
+            home.as_ref()
+                .map(|h| {
+                    h.join(".gemini").join("oauth_creds.json").is_file()
+                        || h.join(".gemini").join("google_accounts.json").is_file()
+                })
+                .unwrap_or(false)
+        }
+        "agy" => {
+            if cache.provider_items.get(name).is_some_and(|v| !v.is_empty()) {
+                return true;
+            }
+            home.as_ref()
+                .map(|h| h.join(".gemini").join("antigravity-cli").join("installation_id").is_file())
+                .unwrap_or(false)
+        }
+        "ollama" => cache.provider_items.get(name).is_some_and(|v| !v.is_empty()) || !spec.models.is_empty(),
+        _ => true,
+    }
+}
+
+/// Build an immediate catalog containing only installed & logged-in providers.
 pub fn load_instant_catalog(config: &RegistryConfig) -> Vec<CatalogEntry> {
     let cache = load_cache();
     let mut all = Vec::new();
 
-    let mut ready = Vec::new();
-    let mut missing = Vec::new();
     for (name, spec) in &config.agents {
-        if spec.is_available() {
-            ready.push((name, spec));
-        } else {
-            missing.push((name, spec));
+        if !is_provider_logged_in(name, spec, &cache) {
+            continue;
         }
-    }
-
-    for (name, spec) in ready.into_iter().chain(missing) {
-        let available = spec.is_available();
+        let available = true;
         let mut items = Vec::new();
 
         for m in &spec.models {
