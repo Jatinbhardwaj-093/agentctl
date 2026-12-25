@@ -1,6 +1,7 @@
 use crate::catalog::{CatalogEntry, EntryKind, load_instant_catalog, refresh_catalog};
-use crate::config::{AgentSpec, PromptMode, RegistryConfig};
+use crate::config::{AgentSpec, PromptMode, RegistryConfig, config_path};
 use crate::runner::{RunOptions, RunResult, StreamEvent, exec_interactive, run_agent};
+use crate::theme::{self, THEMES, Theme};
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -21,23 +22,12 @@ use ratatui::widgets::{
     Wrap,
 };
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
-use std::time::{Duration, Instant};
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
-
-// Tokyo Night inspired palette matching Antigravity's clean dark terminal aesthetic
-const ACCENT: Color = Color::Rgb(125, 207, 255);
-const GREEN: Color = Color::Rgb(158, 206, 106);
-const AMBER: Color = Color::Rgb(224, 175, 104);
-const RED: Color = Color::Rgb(247, 118, 142);
-const LAVENDER: Color = Color::Rgb(187, 154, 247);
-const TEAL: Color = Color::Rgb(115, 218, 202);
-const MUTED: Color = Color::Rgb(86, 95, 137);
-const TEXT: Color = Color::Rgb(192, 202, 245);
-const TEXT_DIM: Color = Color::Rgb(130, 140, 180);
-const BG_SURFACE: Color = Color::Rgb(36, 40, 59);
-const BG_SELECT: Color = Color::Rgb(45, 53, 80);
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const MAX_CONTEXT_CHARS: usize = 24_000;
@@ -53,6 +43,38 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
         desc: "Switch provider / model / agent (keeps context)",
     },
     SlashCmd {
+        cmd: "/theme",
+        desc: "Switch TUI theme (includes native terminal theme)",
+    },
+    SlashCmd {
+        cmd: "/status",
+        desc: "Show active provider, model, theme & context stats",
+    },
+    SlashCmd {
+        cmd: "/doctor",
+        desc: "Check config path & detected provider binaries",
+    },
+    SlashCmd {
+        cmd: "/context",
+        desc: "Inspect conversation context usage",
+    },
+    SlashCmd {
+        cmd: "/export",
+        desc: "Export conversation to markdown file",
+    },
+    SlashCmd {
+        cmd: "/attach",
+        desc: "Attach custom CLI agent (name=cmd [args...])",
+    },
+    SlashCmd {
+        cmd: "/detach",
+        desc: "Detach an agent from config (/detach <name>)",
+    },
+    SlashCmd {
+        cmd: "/tty",
+        desc: "Drop into active provider native interactive TTY",
+    },
+    SlashCmd {
         cmd: "/new",
         desc: "Start fresh conversation (reset context)",
     },
@@ -61,20 +83,16 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
         desc: "Clear screen messages",
     },
     SlashCmd {
-        cmd: "/attach",
-        desc: "Attach custom CLI agent (name=cmd [args...])",
-    },
-    SlashCmd {
-        cmd: "/tty",
-        desc: "Drop into active provider native interactive TTY",
-    },
-    SlashCmd {
         cmd: "/reload",
-        desc: "Reload agents.toml and refresh models",
+        desc: "Reload agents.toml and refresh provider models",
     },
     SlashCmd {
         cmd: "/help",
         desc: "Show shortcuts and commands",
+    },
+    SlashCmd {
+        cmd: "/quit",
+        desc: "Exit agentctl",
     },
 ];
 
@@ -107,6 +125,7 @@ struct RunningJob {
 enum Overlay {
     None,
     AgentPicker,
+    ThemePicker,
     Attach,
     Help,
 }
@@ -117,12 +136,19 @@ enum AppEvent {
 }
 
 enum PickerRow {
-    Header { provider: String, available: bool, count: usize },
-    Item(usize), // index into `catalog`
+    Header {
+        provider: String,
+        available: bool,
+        count: usize,
+    },
+    Item(usize),
 }
 
 struct AppState {
     config: RegistryConfig,
+    theme: &'static Theme,
+    theme_before_preview: Option<&'static Theme>,
+    theme_selected: usize,
     catalog: Vec<CatalogEntry>,
     catalog_refreshing: bool,
     active: CatalogEntry,
@@ -132,6 +158,7 @@ struct AppState {
     cursor: usize,
     history: Vec<String>,
     history_idx: Option<usize>,
+    slash_selected: usize,
     overlay: Overlay,
     picker_query: String,
     picker_selected: usize,
@@ -144,10 +171,16 @@ struct AppState {
     toast_msg: String,
     toast_until: Option<Instant>,
     tick_count: usize,
+    should_quit: bool,
 }
 
 impl AppState {
     fn new(config: RegistryConfig) -> Self {
+        let active_theme = theme::resolve_or_default(config.theme.as_deref());
+        let theme_selected = THEMES
+            .iter()
+            .position(|t| t.id == active_theme.id)
+            .unwrap_or(0);
         let catalog = load_instant_catalog(&config);
         let active = catalog
             .iter()
@@ -165,6 +198,9 @@ impl AppState {
 
         Self {
             config,
+            theme: active_theme,
+            theme_before_preview: None,
+            theme_selected,
             catalog,
             catalog_refreshing: true,
             active,
@@ -174,6 +210,7 @@ impl AppState {
             cursor: 0,
             history: Vec::new(),
             history_idx: None,
+            slash_selected: 0,
             overlay: Overlay::None,
             picker_query: String::new(),
             picker_selected: 0,
@@ -186,6 +223,7 @@ impl AppState {
             toast_msg: String::new(),
             toast_until: None,
             tick_count: 0,
+            should_quit: false,
         }
     }
 
@@ -203,11 +241,33 @@ impl AppState {
         None
     }
 
+    fn push_system_note(&mut self, text: impl Into<String>) {
+        self.messages.push(ChatMessage {
+            role: MsgRole::System,
+            provider: self.active.provider.clone(),
+            model_label: self.active.label.clone(),
+            content: text.into(),
+            stderr: String::new(),
+            duration_ms: None,
+            exit_code: None,
+            streaming: false,
+        });
+        self.auto_scroll = true;
+    }
+
     fn context_turns(&self) -> usize {
         self.messages
             .iter()
             .filter(|m| m.role == MsgRole::User)
             .count()
+    }
+
+    fn context_chars(&self) -> usize {
+        self.messages
+            .iter()
+            .filter(|m| matches!(m.role, MsgRole::User | MsgRole::Assistant))
+            .map(|m| m.content.len())
+            .sum()
     }
 
     fn available_provider_count(&self) -> usize {
@@ -222,11 +282,13 @@ impl AppState {
         let clean = s.replace("\r\n", "\n").replace('\r', "\n");
         self.input.insert_str(self.cursor, &clean);
         self.cursor += clean.len();
+        self.slash_selected = 0;
     }
 
     fn insert_char(&mut self, c: char) {
         self.input.insert(self.cursor, c);
         self.cursor += c.len_utf8();
+        self.slash_selected = 0;
     }
 
     fn backspace(&mut self) {
@@ -238,6 +300,7 @@ impl AppState {
                 .unwrap_or(0);
             self.input.drain(prev..self.cursor);
             self.cursor = prev;
+            self.slash_selected = 0;
         }
     }
 
@@ -246,6 +309,7 @@ impl AppState {
             && let Some((_, ch)) = self.input[self.cursor..].char_indices().next()
         {
             self.input.drain(self.cursor..self.cursor + ch.len_utf8());
+            self.slash_selected = 0;
         }
     }
 
@@ -279,14 +343,14 @@ impl AppState {
             .unwrap_or(0);
         self.input.drain(new_pos..self.cursor);
         self.cursor = new_pos;
+        self.slash_selected = 0;
     }
 
     fn slash_matches(&self) -> Vec<&'static SlashCmd> {
-        let trimmed = self.input.as_str();
-        let normalized = if let Some(rest) = trimmed.strip_prefix('\\') {
+        let normalized = if let Some(rest) = self.input.strip_prefix('\\') {
             format!("/{rest}")
         } else {
-            trimmed.to_string()
+            self.input.clone()
         };
         if !normalized.starts_with('/') || normalized.contains(char::is_whitespace) {
             return Vec::new();
@@ -302,13 +366,30 @@ impl AppState {
         self.picker_query = prefill.to_string();
         self.overlay = Overlay::AgentPicker;
         self.picker_scroll = 0;
-
-        // Pre-select current active entry if visible in filtered list
         let filtered = self.filtered_catalog_indices();
         self.picker_selected = filtered
             .iter()
             .position(|&idx| self.catalog[idx] == self.active)
             .unwrap_or(0);
+    }
+
+    fn open_theme_picker(&mut self) {
+        self.theme_before_preview = Some(self.theme);
+        self.theme_selected = THEMES
+            .iter()
+            .position(|t| t.id == self.theme.id)
+            .unwrap_or(0);
+        self.overlay = Overlay::ThemePicker;
+    }
+
+    fn apply_theme(&mut self, chosen: &'static Theme, persist: bool) {
+        self.theme = chosen;
+        self.theme_before_preview = None;
+        if persist {
+            self.config.theme = Some(chosen.id.to_string());
+            let _ = self.config.save();
+        }
+        self.set_toast(format!("Theme: {}", chosen.name));
     }
 
     fn filtered_catalog_indices(&self) -> Vec<usize> {
@@ -354,17 +435,7 @@ impl AppState {
         let turns = self.context_turns();
         self.active = entry;
         if changed && turns > 0 {
-            self.messages.push(ChatMessage {
-                role: MsgRole::System,
-                provider: self.active.provider.clone(),
-                model_label: self.active.label.clone(),
-                content: format!("Switched to {label} · keeping {turns} turn(s) of context"),
-                stderr: String::new(),
-                duration_ms: None,
-                exit_code: None,
-                streaming: false,
-            });
-            self.auto_scroll = true;
+            self.push_system_note(format!("Switched to {label} · keeping {turns} turn(s) of context"));
         }
         self.set_toast(format!("Active: {label}"));
     }
@@ -391,12 +462,11 @@ impl AppState {
         self.catalog_refreshing = false;
         self.catalog = new_catalog;
 
-        // Keep active selection aligned with fresh availability/labels.
-        if let Some(updated) = self
-            .catalog
-            .iter()
-            .find(|e| e.provider == self.active.provider && e.id == self.active.id && e.kind == self.active.kind)
-        {
+        if let Some(updated) = self.catalog.iter().find(|e| {
+            e.provider == self.active.provider
+                && e.id == self.active.id
+                && e.kind == self.active.kind
+        }) {
             self.active = updated.clone();
         } else if !self.active.available
             && let Some(first_ready) = self.catalog.iter().find(|e| e.available)
@@ -430,7 +500,6 @@ fn build_contextual_prompt(
         return current_prompt.to_string();
     }
 
-    // Collect from newest backwards so recent context always survives truncation.
     let mut blocks: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut truncated = false;
@@ -463,6 +532,50 @@ fn build_contextual_prompt(
     out.push_str(current_prompt);
     out.push_str("\n</latest_user_message>");
     out
+}
+
+fn export_conversation_markdown(messages: &[ChatMessage], arg: &str) -> Result<PathBuf> {
+    let path = if arg.trim().is_empty() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        PathBuf::from(format!("agentctl-chat-{ts}.md"))
+    } else {
+        PathBuf::from(arg.trim())
+    };
+
+    let mut md = String::from("# agentctl Conversation\n\n");
+    for msg in messages {
+        match msg.role {
+            MsgRole::User => {
+                md.push_str("## You\n\n");
+                md.push_str(&msg.content);
+                md.push_str("\n\n");
+            }
+            MsgRole::Assistant => {
+                md.push_str(&format!("## {} · {}\n\n", msg.provider, msg.model_label));
+                md.push_str(&msg.content);
+                md.push_str("\n\n");
+                if !msg.stderr.is_empty() {
+                    md.push_str("```stderr\n");
+                    md.push_str(&msg.stderr);
+                    md.push_str("\n```\n\n");
+                }
+            }
+            MsgRole::System => {
+                md.push_str(&format!("*{}*\n\n", msg.content));
+            }
+        }
+    }
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, md)?;
+    Ok(path)
 }
 
 fn spawn_catalog_refresh(config: RegistryConfig, tx: mpsc::UnboundedSender<AppEvent>) {
@@ -512,10 +625,13 @@ async fn tui_loop(
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
 
-    // Kick off non-blocking background discovery of agy models/agents, ollama models, etc.
     spawn_catalog_refresh(app.config.clone(), tx.clone());
 
     loop {
+        if app.should_quit {
+            app.cancel_running();
+            break;
+        }
         terminal.draw(|f| draw_ui(f, &mut app))?;
 
         tokio::select! {
@@ -546,7 +662,7 @@ async fn tui_loop(
                                 app.picker_scroll = 0;
                             }
                             Overlay::None => app.insert_str(&text),
-                            Overlay::Help => {}
+                            Overlay::Help | Overlay::ThemePicker => {}
                         }
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -567,6 +683,7 @@ async fn tui_loop(
                         }
                         match app.overlay {
                             Overlay::AgentPicker => handle_picker_key(&mut app, key.code, key.modifiers, &tx),
+                            Overlay::ThemePicker => handle_theme_key(&mut app, key.code, key.modifiers),
                             Overlay::Attach => handle_attach_key(&mut app, key.code, &tx),
                             Overlay::Help => {
                                 if matches!(key.code, KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter | KeyCode::Char('q')) {
@@ -681,11 +798,13 @@ fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<A
         return;
     };
     if !spec.is_available() {
-        app.set_toast(format!("`{}` not found on PATH. Use /agent to switch.", spec.command));
+        app.set_toast(format!(
+            "`{}` not found on PATH. Use /agent to switch.",
+            spec.command
+        ));
         return;
     }
 
-    // Cancel any in-flight request before starting the next turn.
     app.cancel_running();
 
     let contextual_prompt = build_contextual_prompt(&app.messages, &prompt, MAX_CONTEXT_CHARS);
@@ -740,7 +859,9 @@ fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<A
             agent_id,
             ..Default::default()
         };
-        if let Err(err) = run_agent(&provider, &spec, &contextual_prompt, &opts, Some(stx.clone())).await {
+        if let Err(err) =
+            run_agent(&provider, &spec, &contextual_prompt, &opts, Some(stx.clone())).await
+        {
             let _ = stx.send(StreamEvent::StderrLine {
                 agent: provider.clone(),
                 line: format!("error: {err:#}"),
@@ -773,13 +894,13 @@ fn handle_submit(
     let raw = std::mem::take(&mut app.input);
     app.cursor = 0;
     app.history_idx = None;
+    app.slash_selected = 0;
 
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
 
-    // Handle slash commands (and `\agent` alias if user literally types backslash)
     let normalized = if let Some(rest) = trimmed.strip_prefix('\\') {
         format!("/{rest}")
     } else {
@@ -804,6 +925,91 @@ fn handle_submit(
                     }
                 }
                 app.open_agent_picker(arg);
+                return Ok(false);
+            }
+            "/theme" | "/themes" => {
+                if !arg.is_empty() {
+                    if let Some(found) = theme::by_id(arg) {
+                        app.apply_theme(found, true);
+                        return Ok(false);
+                    }
+                    app.set_toast(format!("Unknown theme: {arg}"));
+                }
+                app.open_theme_picker();
+                return Ok(false);
+            }
+            "/status" => {
+                let cfg_path = config_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "unknown".into());
+                let info = format!(
+                    "Status · active: {} · theme: {} ({}) · context: {} turn(s) (~{} chars) · providers: {}/{} ready · config: {}",
+                    app.active.display_title(),
+                    app.theme.name,
+                    app.theme.id,
+                    app.context_turns(),
+                    app.context_chars(),
+                    app.available_provider_count(),
+                    app.config.agents.len(),
+                    cfg_path
+                );
+                app.push_system_note(info);
+                return Ok(false);
+            }
+            "/doctor" => {
+                let mut report = Vec::new();
+                let cfg_line = match config_path() {
+                    Ok(p) => format!("config: {} (exists: {})", p.display(), p.exists()),
+                    Err(e) => format!("config error: {e}"),
+                };
+                report.push(cfg_line);
+                for (name, spec) in &app.config.agents {
+                    let mark = if spec.is_available() { "OK" } else { "MISSING" };
+                    report.push(format!("  [{mark:<7}] {name} -> {}", spec.command));
+                }
+                app.push_system_note(report.join("\n"));
+                return Ok(false);
+            }
+            "/context" => {
+                let turns = app.context_turns();
+                let chars = app.context_chars();
+                let pct = ((chars as f64 / MAX_CONTEXT_CHARS as f64) * 100.0).min(100.0);
+                app.push_system_note(format!(
+                    "Context: {turns} user turn(s) · {chars}/{MAX_CONTEXT_CHARS} chars ({pct:.0}% of rolling window)"
+                ));
+                return Ok(false);
+            }
+            "/export" => {
+                if app.messages.is_empty() {
+                    app.set_toast("Nothing to export yet");
+                    return Ok(false);
+                }
+                match export_conversation_markdown(&app.messages, arg) {
+                    Ok(p) => {
+                        app.push_system_note(format!("Exported conversation to {}", p.display()));
+                        app.set_toast(format!("Saved {}", p.display()));
+                    }
+                    Err(e) => app.set_toast(format!("Export failed: {e}")),
+                }
+                return Ok(false);
+            }
+            "/detach" => {
+                if arg.is_empty() {
+                    app.set_toast("Usage: /detach <agent-name>");
+                    return Ok(false);
+                }
+                if app.config.detach(arg) {
+                    let _ = app.config.save();
+                    app.catalog = load_instant_catalog(&app.config);
+                    if app.active.provider == arg
+                        && let Some(first) = app.catalog.iter().find(|e| e.available).cloned()
+                    {
+                        app.active = first;
+                    }
+                    app.set_toast(format!("Detached '{arg}'"));
+                } else {
+                    app.set_toast(format!("Agent '{arg}' not found"));
+                }
                 return Ok(false);
             }
             "/new" | "/reset" => {
@@ -835,6 +1041,7 @@ fn handle_submit(
             "/reload" => {
                 if let Ok(reloaded) = RegistryConfig::load() {
                     app.config = reloaded;
+                    app.theme = theme::resolve_or_default(app.config.theme.as_deref());
                     app.catalog_refreshing = true;
                     app.set_toast("Reloading config & provider models...");
                     spawn_catalog_refresh(app.config.clone(), tx.clone());
@@ -845,9 +1052,12 @@ fn handle_submit(
                 app.overlay = Overlay::Help;
                 return Ok(false);
             }
+            "/quit" | "/exit" => {
+                app.should_quit = true;
+                return Ok(false);
+            }
             _ => {
-                // Unknown slash command falls through as toast so it doesn't silently waste an LLM call
-                app.set_toast(format!("Unknown command: {cmd} (try /agent or /help)"));
+                app.set_toast(format!("Unknown command: {cmd} (try /help)"));
                 return Ok(false);
             }
         }
@@ -868,7 +1078,6 @@ fn handle_key(
     modifiers: KeyModifiers,
     tx: &mpsc::UnboundedSender<AppEvent>,
 ) -> Result<bool> {
-    // Shift+Enter or Alt+Enter inserts newline
     if code == KeyCode::Enter
         && (modifiers.contains(KeyModifiers::SHIFT) || modifiers.contains(KeyModifiers::ALT))
     {
@@ -876,21 +1085,60 @@ fn handle_key(
         return Ok(false);
     }
 
+    let slash_matches = app.slash_matches();
+    if !slash_matches.is_empty() {
+        match code {
+            KeyCode::Up => {
+                app.slash_selected = if app.slash_selected == 0 {
+                    slash_matches.len() - 1
+                } else {
+                    app.slash_selected - 1
+                };
+                return Ok(false);
+            }
+            KeyCode::Down => {
+                app.slash_selected = (app.slash_selected + 1) % slash_matches.len();
+                return Ok(false);
+            }
+            KeyCode::Tab => {
+                if let Some(sel) = slash_matches.get(app.slash_selected) {
+                    app.input = sel.cmd.to_string();
+                    app.cursor = app.input.len();
+                    app.slash_selected = 0;
+                }
+                return Ok(false);
+            }
+            KeyCode::Enter => {
+                // If user typed partial prefix like `/th`, complete highlighted command and run it.
+                if let Some(sel) = slash_matches.get(app.slash_selected) {
+                    let norm = app
+                        .input
+                        .strip_prefix('\\')
+                        .map(|r| format!("/{r}"))
+                        .unwrap_or_else(|| app.input.clone());
+                    if norm != sel.cmd {
+                        app.input = sel.cmd.to_string();
+                        app.cursor = app.input.len();
+                    }
+                }
+                return handle_submit(terminal, app, tx);
+            }
+            _ => {}
+        }
+    }
+
     match code {
         KeyCode::F(1) => app.overlay = Overlay::Help,
         KeyCode::F(2) => app.open_agent_picker(""),
+        KeyCode::F(3) => app.open_theme_picker(),
         KeyCode::Char('p') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.open_agent_picker("");
         }
+        KeyCode::Char('t') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.open_theme_picker();
+        }
         KeyCode::Esc => {
             app.cancel_running();
-        }
-        KeyCode::Tab => {
-            let matches = app.slash_matches();
-            if let Some(first) = matches.first() {
-                app.input = first.cmd.to_string();
-                app.cursor = app.input.len();
-            }
         }
         KeyCode::Enter => {
             return handle_submit(terminal, app, tx);
@@ -957,6 +1205,7 @@ fn handle_key(
         KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.input.drain(..app.cursor);
             app.cursor = 0;
+            app.slash_selected = 0;
         }
         KeyCode::Char('w') if modifiers.contains(KeyModifiers::CONTROL) => app.delete_word_back(),
         KeyCode::Backspace => app.backspace(),
@@ -1029,6 +1278,47 @@ fn handle_picker_key(
             app.picker_query.push(c);
             app.picker_selected = 0;
             app.picker_scroll = 0;
+        }
+        _ => {}
+    }
+}
+
+fn handle_theme_key(app: &mut AppState, code: KeyCode, modifiers: KeyModifiers) {
+    match code {
+        KeyCode::Esc => {
+            if let Some(prev) = app.theme_before_preview.take() {
+                app.theme = prev;
+            }
+            app.overlay = Overlay::None;
+        }
+        KeyCode::Up | KeyCode::BackTab => {
+            app.theme_selected = if app.theme_selected == 0 {
+                THEMES.len() - 1
+            } else {
+                app.theme_selected - 1
+            };
+            app.theme = &THEMES[app.theme_selected];
+        }
+        KeyCode::Down | KeyCode::Tab => {
+            app.theme_selected = (app.theme_selected + 1) % THEMES.len();
+            app.theme = &THEMES[app.theme_selected];
+        }
+        KeyCode::Char('p') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.theme_selected = if app.theme_selected == 0 {
+                THEMES.len() - 1
+            } else {
+                app.theme_selected - 1
+            };
+            app.theme = &THEMES[app.theme_selected];
+        }
+        KeyCode::Char('n') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.theme_selected = (app.theme_selected + 1) % THEMES.len();
+            app.theme = &THEMES[app.theme_selected];
+        }
+        KeyCode::Enter => {
+            let chosen = &THEMES[app.theme_selected];
+            app.overlay = Overlay::None;
+            app.apply_theme(chosen, true);
         }
         _ => {}
     }
@@ -1121,7 +1411,7 @@ fn handle_attach_key(
 }
 
 /// Render inline markdown (`**bold**` and `` `code` ``).
-fn render_inline(text: &str, base: Style) -> Vec<Span<'static>> {
+fn render_inline(text: &str, base: Style, t: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut rest = text;
 
@@ -1150,9 +1440,9 @@ fn render_inline(text: &str, base: Style) -> Vec<Span<'static>> {
         if let Some(end) = after.find(delim) {
             let inner = &after[..end];
             let style = if delim == "**" {
-                base.add_modifier(Modifier::BOLD).fg(Color::White)
+                base.add_modifier(Modifier::BOLD).fg(t.text_strong)
             } else {
-                Style::default().fg(TEAL).bg(BG_SURFACE)
+                Style::default().fg(t.teal).bg(t.bg_surface)
             };
             spans.push(Span::styled(inner.to_string(), style));
             rest = &after[end + delim.len()..];
@@ -1168,7 +1458,7 @@ fn render_inline(text: &str, base: Style) -> Vec<Span<'static>> {
     spans
 }
 
-fn render_markdown_body(body: &str) -> Vec<Line<'static>> {
+fn render_markdown_body(body: &str, t: &Theme) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut in_code = false;
 
@@ -1182,13 +1472,13 @@ fn render_markdown_body(body: &str) -> Vec<Line<'static>> {
             } else {
                 "╰───".to_string()
             };
-            lines.push(Line::from(Span::styled(label, Style::default().fg(MUTED))));
+            lines.push(Line::from(Span::styled(label, Style::default().fg(t.muted))));
             continue;
         }
         if in_code {
             lines.push(Line::from(vec![
-                Span::styled("│ ", Style::default().fg(MUTED)),
-                Span::styled(raw.to_string(), Style::default().fg(TEAL)),
+                Span::styled("│ ", Style::default().fg(t.muted)),
+                Span::styled(raw.to_string(), Style::default().fg(t.teal)),
             ]));
             continue;
         }
@@ -1198,15 +1488,16 @@ fn render_markdown_body(body: &str) -> Vec<Line<'static>> {
             let heading = trimmed.trim_start_matches('#').trim_start();
             lines.push(Line::from(Span::styled(
                 heading.to_string(),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             )));
         } else if let Some(quote) = trimmed.strip_prefix("> ") {
-            let mut spans = vec![Span::styled("│ ", Style::default().fg(MUTED))];
+            let mut spans = vec![Span::styled("│ ", Style::default().fg(t.muted))];
             spans.extend(render_inline(
                 quote,
                 Style::default()
-                    .fg(TEXT_DIM)
+                    .fg(t.text_dim)
                     .add_modifier(Modifier::ITALIC),
+                t,
             ));
             lines.push(Line::from(spans));
         } else if let Some(item) = trimmed
@@ -1216,18 +1507,23 @@ fn render_markdown_body(body: &str) -> Vec<Line<'static>> {
             let indent = raw.len() - trimmed.len();
             let mut spans = vec![
                 Span::raw(" ".repeat(indent)),
-                Span::styled("• ", Style::default().fg(ACCENT)),
+                Span::styled("• ", Style::default().fg(t.accent)),
             ];
-            spans.extend(render_inline(item, Style::default().fg(TEXT)));
+            spans.extend(render_inline(item, Style::default().fg(t.text), t));
             lines.push(Line::from(spans));
         } else {
-            lines.push(Line::from(render_inline(raw, Style::default().fg(TEXT))));
+            lines.push(Line::from(render_inline(
+                raw,
+                Style::default().fg(t.text),
+                t,
+            )));
         }
     }
     lines
 }
 
 fn build_message_lines(app: &AppState) -> Vec<Line<'static>> {
+    let t = app.theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let spinner_frame = SPINNER[app.tick_count % SPINNER.len()];
 
@@ -1242,12 +1538,12 @@ fn build_message_lines(app: &AppState) -> Vec<Line<'static>> {
                     lines.push(Line::from(vec![
                         Span::styled(
                             prefix.to_string(),
-                            Style::default().fg(LAVENDER).add_modifier(Modifier::BOLD),
+                            Style::default().fg(t.lavender).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
                             part.to_string(),
                             Style::default()
-                                .fg(Color::White)
+                                .fg(t.text_strong)
                                 .add_modifier(Modifier::BOLD),
                         ),
                     ]));
@@ -1261,11 +1557,11 @@ fn build_message_lines(app: &AppState) -> Vec<Line<'static>> {
                         } else {
                             "◆ ".to_string()
                         },
-                        Style::default().fg(if msg.streaming { AMBER } else { ACCENT }),
+                        Style::default().fg(if msg.streaming { t.amber } else { t.accent }),
                     ),
                     Span::styled(
                         format!("{} · {}", msg.provider, msg.model_label),
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                     ),
                 ];
                 if msg.streaming {
@@ -1274,7 +1570,7 @@ fn build_message_lines(app: &AppState) -> Vec<Line<'static>> {
                     {
                         hdr.push(Span::styled(
                             format!("  {}", fmt_duration(job.started_at.elapsed().as_millis())),
-                            Style::default().fg(AMBER),
+                            Style::default().fg(t.amber),
                         ));
                     }
                 } else if let Some(ms) = msg.duration_ms {
@@ -1283,19 +1579,23 @@ fn build_message_lines(app: &AppState) -> Vec<Line<'static>> {
                         if ok {
                             format!("  {}", fmt_duration(ms))
                         } else {
-                            format!("  exit {} · {}", msg.exit_code.unwrap_or(1), fmt_duration(ms))
+                            format!(
+                                "  exit {} · {}",
+                                msg.exit_code.unwrap_or(1),
+                                fmt_duration(ms)
+                            )
                         },
-                        Style::default().fg(if ok { GREEN } else { RED }),
+                        Style::default().fg(if ok { t.green } else { t.red }),
                     ));
                 }
                 lines.push(Line::from(hdr));
 
                 if !msg.content.is_empty() {
-                    lines.extend(render_markdown_body(&msg.content));
+                    lines.extend(render_markdown_body(&msg.content, t));
                 } else if msg.streaming {
                     lines.push(Line::from(Span::styled(
                         "  thinking...",
-                        Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+                        Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
                     )));
                 }
 
@@ -1303,16 +1603,18 @@ fn build_message_lines(app: &AppState) -> Vec<Line<'static>> {
                     for line in msg.stderr.split('\n') {
                         lines.push(Line::from(Span::styled(
                             format!("! {line}"),
-                            Style::default().fg(RED),
+                            Style::default().fg(t.red),
                         )));
                     }
                 }
             }
             MsgRole::System => {
-                lines.push(Line::from(Span::styled(
-                    format!("  ── {} ──", msg.content),
-                    Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
-                )));
+                for line in msg.content.split('\n') {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {line}"),
+                        Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+                    )));
+                }
             }
         }
     }
@@ -1380,7 +1682,7 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
     } else {
         Vec::new()
     };
-    let slash_height = slash_matches.len().min(6) as u16;
+    let slash_height = slash_matches.len().min(7) as u16;
 
     let inner_prompt_w = area.width.saturating_sub(2) as usize;
     let (wrapped_input, cursor_row, cursor_col) =
@@ -1388,15 +1690,15 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
     let prompt_lines_height = wrapped_input.len().clamp(1, 5) as u16;
 
     let mut constraints = vec![
-        Constraint::Length(1), // Minimal Antigravity-style header
-        Constraint::Length(1), // Hairline divider
-        Constraint::Min(6),    // Full-width unified conversation
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(6),
     ];
     if slash_height > 0 {
-        constraints.push(Constraint::Length(slash_height + 2)); // Slash command popup
+        constraints.push(Constraint::Length(slash_height + 2));
     }
-    constraints.push(Constraint::Length(prompt_lines_height + 2)); // Always-ready prompt box
-    constraints.push(Constraint::Length(1)); // Minimal footer
+    constraints.push(Constraint::Length(prompt_lines_height + 2));
+    constraints.push(Constraint::Length(1));
 
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -1416,7 +1718,7 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
     draw_chat(f, app, chat_rect);
 
     if let Some(s_rect) = slash_rect {
-        draw_slash_popup(f, &slash_matches, s_rect);
+        draw_slash_popup(f, app, &slash_matches, s_rect);
     }
 
     draw_prompt_box(f, app, prompt_rect, &wrapped_input, cursor_row, cursor_col);
@@ -1424,13 +1726,15 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
 
     match app.overlay {
         Overlay::AgentPicker => draw_agent_picker(f, app, area),
+        Overlay::ThemePicker => draw_theme_picker(f, app, area),
         Overlay::Attach => draw_attach_modal(f, app, area),
-        Overlay::Help => draw_help_modal(f, area),
+        Overlay::Help => draw_help_modal(f, app.theme, area),
         Overlay::None => {}
     }
 }
 
 fn draw_header(f: &mut ratatui::Frame, app: &AppState, header: Rect, divider: Rect) {
+    let t = app.theme;
     let left_label = " ◆ agentctl";
     let turns = app.context_turns();
     let active_dot = if app.running.is_some() {
@@ -1441,15 +1745,15 @@ fn draw_header(f: &mut ratatui::Frame, app: &AppState, header: Rect, divider: Re
         "○"
     };
     let dot_color = if app.running.is_some() {
-        AMBER
+        t.amber
     } else if app.active.available {
-        GREEN
+        t.green
     } else {
-        MUTED
+        t.muted
     };
 
     let sync_tag = if app.catalog_refreshing {
-        format!("  {} syncing models", SPINNER[app.tick_count % SPINNER.len()])
+        format!("  {} syncing", SPINNER[app.tick_count % SPINNER.len()])
     } else {
         String::new()
     };
@@ -1471,53 +1775,58 @@ fn draw_header(f: &mut ratatui::Frame, app: &AppState, header: Rect, divider: Re
     let line = Line::from(vec![
         Span::styled(
             left_label,
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         ),
         Span::raw(" ".repeat(pad as usize)),
         Span::styled(format!("{active_dot} "), Style::default().fg(dot_color)),
-        Span::styled(right_text, Style::default().fg(TEXT_DIM)),
+        Span::styled(right_text, Style::default().fg(t.text_dim)),
     ]);
     f.render_widget(Paragraph::new(line), header);
 
     let rule = "─".repeat(divider.width as usize);
     f.render_widget(
-        Paragraph::new(Span::styled(rule, Style::default().fg(BG_SURFACE))),
+        Paragraph::new(Span::styled(rule, Style::default().fg(t.muted))),
         divider,
     );
 }
 
 fn draw_chat(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
+    let t = app.theme;
     if app.messages.is_empty() {
         let ready = app.available_provider_count();
         let welcome = vec![
             Line::default(),
             Line::from(Span::styled(
                 "  ◆ agentctl",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
                 format!(
-                    "  Unified multi-agent conversation · {ready} provider(s) ready · {} model(s) discovered",
-                    app.catalog.len()
+                    "  Unified multi-agent chat · {ready} provider(s) ready · {} model(s) · theme: {}",
+                    app.catalog.len(),
+                    t.name
                 ),
-                Style::default().fg(TEXT_DIM),
+                Style::default().fg(t.text_dim),
             )),
             Line::default(),
             Line::from(vec![
-                Span::styled("  Active: ", Style::default().fg(MUTED)),
+                Span::styled("  Active: ", Style::default().fg(t.muted)),
                 Span::styled(
                     app.active.display_title(),
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(t.text_strong)
+                        .add_modifier(Modifier::BOLD),
                 ),
             ]),
             Line::default(),
             Line::from(vec![
-                Span::styled("  Type ", Style::default().fg(MUTED)),
-                Span::styled("/agent", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-                Span::styled(
-                    " to switch across all logged-in providers & models while keeping full context.",
-                    Style::default().fg(MUTED),
-                ),
+                Span::styled("  Commands: ", Style::default().fg(t.muted)),
+                Span::styled("/agent", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(" switch model  ·  ", Style::default().fg(t.muted)),
+                Span::styled("/theme", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(" change theme  ·  ", Style::default().fg(t.muted)),
+                Span::styled("/help", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+                Span::styled(" all commands", Style::default().fg(t.muted)),
             ]),
         ];
         f.render_widget(Paragraph::new(welcome).wrap(Wrap { trim: false }), area);
@@ -1559,28 +1868,39 @@ fn draw_chat(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
             .end_symbol(None)
             .track_symbol(Some("│"))
             .thumb_symbol("█")
-            .track_style(Style::default().fg(BG_SURFACE))
-            .thumb_style(Style::default().fg(MUTED));
+            .track_style(Style::default().fg(t.bg_surface))
+            .thumb_style(Style::default().fg(t.muted));
         f.render_stateful_widget(scrollbar, area, &mut sb_state);
     }
 }
 
-fn draw_slash_popup(f: &mut ratatui::Frame, matches: &[&SlashCmd], area: Rect) {
+fn draw_slash_popup(
+    f: &mut ratatui::Frame,
+    app: &AppState,
+    matches: &[&SlashCmd],
+    area: Rect,
+) {
+    let t = app.theme;
+    let sel = app.slash_selected.min(matches.len().saturating_sub(1));
+    let visible = area.height.saturating_sub(2) as usize;
+    let start = if sel >= visible { sel + 1 - visible } else { 0 };
+
     let rows: Vec<Line> = matches
         .iter()
-        .take(6)
         .enumerate()
+        .skip(start)
+        .take(visible)
         .map(|(i, s)| {
-            let bg = if i == 0 { BG_SELECT } else { Color::Reset };
+            let bg = if i == sel { t.bg_select } else { Color::Reset };
             Line::from(vec![
                 Span::styled(
                     format!(" {:<10}", s.cmd),
                     Style::default()
-                        .fg(ACCENT)
+                        .fg(t.accent)
                         .bg(bg)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!(" {}", s.desc), Style::default().fg(TEXT_DIM).bg(bg)),
+                Span::styled(format!(" {}", s.desc), Style::default().fg(t.text_dim).bg(bg)),
             ])
         })
         .collect();
@@ -1589,8 +1909,8 @@ fn draw_slash_popup(f: &mut ratatui::Frame, matches: &[&SlashCmd], area: Rect) {
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(MUTED))
-            .title(Span::styled(" commands ", Style::default().fg(TEXT_DIM))),
+            .border_style(Style::default().fg(t.muted))
+            .title(Span::styled(" commands (/ or \\) ", Style::default().fg(t.text_dim))),
     );
     f.render_widget(popup, area);
 }
@@ -1603,6 +1923,7 @@ fn draw_prompt_box(
     cursor_row: usize,
     cursor_col: usize,
 ) {
+    let t = app.theme;
     let visible_rows = area.height.saturating_sub(2) as usize;
     let start_row = if cursor_row >= visible_rows {
         cursor_row - visible_rows + 1
@@ -1613,24 +1934,24 @@ fn draw_prompt_box(
     let display_lines: Vec<Line> = if app.input.is_empty() {
         vec![Line::from(Span::styled(
             format!(
-                "Message {} · or type /agent to switch...",
+                "Message {} · /agent switch · /theme colors...",
                 app.active.display_title()
             ),
-            Style::default().fg(MUTED),
+            Style::default().fg(t.muted),
         ))]
     } else {
         wrapped
             .iter()
             .skip(start_row)
             .take(visible_rows)
-            .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(Color::White))))
+            .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(t.text_strong))))
             .collect()
     };
 
     let border_color = if app.overlay == Overlay::None {
-        ACCENT
+        t.accent
     } else {
-        MUTED
+        t.muted
     };
 
     let input_box = Paragraph::new(display_lines).block(
@@ -1640,7 +1961,7 @@ fn draw_prompt_box(
             .border_style(Style::default().fg(border_color))
             .title(Span::styled(
                 format!(" > {} ", app.active.display_title()),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             )),
     );
     f.render_widget(input_box, area);
@@ -1654,24 +1975,27 @@ fn draw_prompt_box(
 }
 
 fn draw_footer(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
+    let t = app.theme;
     if let Some(toast) = app.active_toast() {
         let bar = Paragraph::new(Line::from(Span::styled(
             format!(" {toast}"),
-            Style::default().fg(AMBER),
+            Style::default().fg(t.amber),
         )));
         f.render_widget(bar, area);
         return;
     }
 
-    let k = Style::default().fg(TEXT_DIM).add_modifier(Modifier::BOLD);
-    let d = Style::default().fg(MUTED);
+    let k = Style::default().fg(t.text_dim).add_modifier(Modifier::BOLD);
+    let d = Style::default().fg(t.muted);
     let esc_label = if app.running.is_some() { "cancel" } else { "idle" };
 
     let line = Line::from(vec![
         Span::styled(" /agent", k),
         Span::styled(" switch  ", d),
+        Span::styled("/theme", k),
+        Span::styled(" theme  ", d),
         Span::styled("/new", k),
-        Span::styled(" reset ctx  ", d),
+        Span::styled(" reset  ", d),
         Span::styled("Ctrl+O", k),
         Span::styled(" tty  ", d),
         Span::styled("Esc", k),
@@ -1685,6 +2009,7 @@ fn draw_footer(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
 }
 
 fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
+    let t = app.theme;
     let w = 74.min(area.width.saturating_sub(4));
     let h = 22.min(area.height.saturating_sub(4));
     let popup = centered_rect(w, h, area);
@@ -1699,12 +2024,12 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let outer = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
+        .border_style(Style::default().fg(t.accent))
         .title(Span::styled(
             " Select Agent / Model ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
         ))
-        .title_bottom(Span::styled(title_suffix, Style::default().fg(MUTED)));
+        .title_bottom(Span::styled(title_suffix, Style::default().fg(t.muted)));
     f.render_widget(outer, popup);
 
     let inner = popup.inner(Margin {
@@ -1714,28 +2039,31 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Search input
-            Constraint::Length(1), // Divider
-            Constraint::Min(3),    // Grouped list
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
         ])
         .split(inner);
 
     let search_line = if app.picker_query.is_empty() {
         Line::from(vec![
-            Span::styled(" ⌕ ", Style::default().fg(ACCENT)),
-            Span::styled("Type to filter providers or models...", Style::default().fg(MUTED)),
+            Span::styled(" ⌕ ", Style::default().fg(t.accent)),
+            Span::styled(
+                "Type to filter providers or models...",
+                Style::default().fg(t.muted),
+            ),
         ])
     } else {
         Line::from(vec![
-            Span::styled(" ⌕ ", Style::default().fg(ACCENT)),
-            Span::styled(app.picker_query.as_str(), Style::default().fg(Color::White)),
+            Span::styled(" ⌕ ", Style::default().fg(t.accent)),
+            Span::styled(app.picker_query.as_str(), Style::default().fg(t.text_strong)),
         ])
     };
     f.render_widget(Paragraph::new(search_line), sections[0]);
     f.render_widget(
         Paragraph::new(Span::styled(
             "─".repeat(sections[1].width as usize),
-            Style::default().fg(BG_SURFACE),
+            Style::default().fg(t.muted),
         )),
         sections[1],
     );
@@ -1745,7 +2073,7 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
         f.render_widget(
             Paragraph::new(Span::styled(
                 "  No matching agents or models.",
-                Style::default().fg(MUTED),
+                Style::default().fg(t.muted),
             )),
             sections[2],
         );
@@ -1762,19 +2090,19 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
                     count,
                 } => {
                     let dot = if available { "●" } else { "○" };
-                    let color = if available { GREEN } else { MUTED };
+                    let color = if available { t.green } else { t.muted };
                     let status = if available { "ready" } else { "not installed" };
                     rendered.push(Line::from(vec![
                         Span::styled(format!(" {dot} "), Style::default().fg(color)),
                         Span::styled(
                             provider,
                             Style::default()
-                                .fg(if available { Color::White } else { MUTED })
+                                .fg(if available { t.text_strong } else { t.muted })
                                 .add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
                             format!("  ({count} · {status})"),
-                            Style::default().fg(MUTED),
+                            Style::default().fg(t.muted),
                         ),
                     ]));
                 }
@@ -1787,12 +2115,11 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
                     }
                     selectable_counter += 1;
 
-                    let bg = if is_cursor { BG_SELECT } else { Color::Reset };
+                    let bg = if is_cursor { t.bg_select } else { Color::Reset };
                     let marker = if is_active { "✓ " } else { "  " };
                     let kind_tag = match entry.kind {
                         EntryKind::Agent => "@agent ",
-                        EntryKind::Default => "",
-                        EntryKind::Model => "",
+                        EntryKind::Default | EntryKind::Model => "",
                     };
                     let id_hint = entry
                         .id
@@ -1802,24 +2129,25 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
                         .unwrap_or_default();
 
                     let fg = if !entry.available {
-                        MUTED
+                        t.muted
                     } else if is_cursor {
-                        Color::White
+                        t.text_strong
                     } else {
-                        TEXT
+                        t.text
                     };
 
                     rendered.push(Line::from(vec![
-                        Span::styled(format!("   {marker}"), Style::default().fg(GREEN).bg(bg)),
-                        Span::styled(kind_tag, Style::default().fg(LAVENDER).bg(bg)),
+                        Span::styled(format!("   {marker}"), Style::default().fg(t.green).bg(bg)),
+                        Span::styled(kind_tag, Style::default().fg(t.lavender).bg(bg)),
                         Span::styled(
                             entry.label.clone(),
-                            Style::default()
-                                .fg(fg)
-                                .bg(bg)
-                                .add_modifier(if is_cursor { Modifier::BOLD } else { Modifier::empty() }),
+                            Style::default().fg(fg).bg(bg).add_modifier(if is_cursor {
+                                Modifier::BOLD
+                            } else {
+                                Modifier::empty()
+                            }),
                         ),
-                        Span::styled(id_hint, Style::default().fg(MUTED).bg(bg)),
+                        Span::styled(id_hint, Style::default().fg(t.muted).bg(bg)),
                     ]));
                 }
             }
@@ -1841,35 +2169,94 @@ fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     f.set_cursor_position(Position::new(cx, sections[0].y));
 }
 
+fn draw_theme_picker(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
+    let t = app.theme;
+    let w = 68.min(area.width.saturating_sub(4));
+    let h = (THEMES.len() as u16 + 4).min(area.height.saturating_sub(4));
+    let popup = centered_rect(w, h, area);
+    f.render_widget(Clear, popup);
+
+    let saved_id = app.config.theme.as_deref().unwrap_or("terminal");
+    let rows: Vec<Line> = THEMES
+        .iter()
+        .enumerate()
+        .map(|(i, th)| {
+            let is_cursor = i == app.theme_selected;
+            let is_saved = th.id == saved_id;
+            let bg = if is_cursor { t.bg_select } else { Color::Reset };
+            let marker = if is_saved { "✓ " } else { "  " };
+            Line::from(vec![
+                Span::styled(format!(" {marker}"), Style::default().fg(t.green).bg(bg)),
+                Span::styled("●", Style::default().fg(th.accent).bg(bg)),
+                Span::styled("●", Style::default().fg(th.green).bg(bg)),
+                Span::styled("●", Style::default().fg(th.lavender).bg(bg)),
+                Span::styled("● ", Style::default().fg(th.amber).bg(bg)),
+                Span::styled(
+                    format!("{:<18}", th.name),
+                    Style::default()
+                        .fg(if is_cursor { t.text_strong } else { t.text })
+                        .bg(bg)
+                        .add_modifier(if is_cursor {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    th.description,
+                    Style::default().fg(t.text_dim).bg(bg),
+                ),
+            ])
+        })
+        .collect();
+
+    let modal = Paragraph::new(rows).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(t.accent))
+            .title(Span::styled(
+                " Select Theme (live preview) ",
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ))
+            .title_bottom(Span::styled(
+                " Up/Down preview · Enter save · Esc revert ",
+                Style::default().fg(t.muted),
+            )),
+    );
+    f.render_widget(modal, popup);
+}
+
 fn draw_attach_modal(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
+    let t = app.theme;
     let popup = centered_rect(64, 5, area);
     f.render_widget(Clear, popup);
     let text = if app.attach_input.is_empty() {
         Line::from(Span::styled(
             "e.g. mybot=python3 bot.py --fast",
-            Style::default().fg(MUTED),
+            Style::default().fg(t.muted),
         ))
     } else {
         Line::from(Span::styled(
             app.attach_input.as_str(),
-            Style::default().fg(Color::White),
+            Style::default().fg(t.text_strong),
         ))
     };
     let modal = Paragraph::new(vec![
         text,
         Line::from(Span::styled(
             "Enter: save & switch · Esc: cancel",
-            Style::default().fg(MUTED),
+            Style::default().fg(t.muted),
         )),
     ])
     .block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(AMBER))
+            .border_style(Style::default().fg(t.amber))
             .title(Span::styled(
                 " Attach Agent (name=command [args...]) ",
-                Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.amber).add_modifier(Modifier::BOLD),
             )),
     );
     f.render_widget(modal, popup);
@@ -1878,35 +2265,37 @@ fn draw_attach_modal(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
     f.set_cursor_position(Position::new((popup.x + 1 + col).min(max_x), popup.y + 1));
 }
 
-fn draw_help_modal(f: &mut ratatui::Frame, area: Rect) {
-    let popup = centered_rect(62, 16, area);
+fn draw_help_modal(f: &mut ratatui::Frame, t: &Theme, area: Rect) {
+    let popup = centered_rect(66, 20, area);
     f.render_widget(Clear, popup);
-    let k = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
-    let d = Style::default().fg(TEXT);
+    let k = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let d = Style::default().fg(t.text);
     let rows = vec![
-        Line::from(vec![Span::styled("  /agent (Ctrl+P)  ", k), Span::styled("Search & switch provider / model", d)]),
-        Line::from(vec![Span::styled("  /new (Ctrl+N)    ", k), Span::styled("Start fresh conversation (reset context)", d)]),
-        Line::from(vec![Span::styled("  /clear (Ctrl+L)  ", k), Span::styled("Clear conversation view", d)]),
-        Line::from(vec![Span::styled("  /attach          ", k), Span::styled("Attach custom CLI agent", d)]),
-        Line::from(vec![Span::styled("  /tty (Ctrl+O)    ", k), Span::styled("Drop into active provider native TTY", d)]),
-        Line::from(vec![Span::styled("  /reload (Ctrl+R) ", k), Span::styled("Reload config & rediscover models", d)]),
-        Line::from(vec![Span::styled("  Enter            ", k), Span::styled("Send message with full context", d)]),
-        Line::from(vec![Span::styled("  Shift/Alt+Enter  ", k), Span::styled("Insert newline in prompt", d)]),
-        Line::from(vec![Span::styled("  Up / Down        ", k), Span::styled("Prompt history", d)]),
-        Line::from(vec![Span::styled("  PgUp/PgDn/Wheel  ", k), Span::styled("Scroll conversation", d)]),
-        Line::from(vec![Span::styled("  Esc              ", k), Span::styled("Cancel running turn / close popup", d)]),
-        Line::from(vec![Span::styled("  Ctrl+Q / Ctrl+C  ", k), Span::styled("Quit agentctl", d)]),
+        Line::from(vec![Span::styled("  /agent (Ctrl+P)   ", k), Span::styled("Search & switch provider / model", d)]),
+        Line::from(vec![Span::styled("  /theme (Ctrl+T)   ", k), Span::styled("Pick theme w/ live preview (incl. native)", d)]),
+        Line::from(vec![Span::styled("  /status           ", k), Span::styled("Show active model, theme & context stats", d)]),
+        Line::from(vec![Span::styled("  /doctor           ", k), Span::styled("Check config & detected provider CLIs", d)]),
+        Line::from(vec![Span::styled("  /context          ", k), Span::styled("Inspect rolling context window usage", d)]),
+        Line::from(vec![Span::styled("  /export [path]    ", k), Span::styled("Save conversation as markdown", d)]),
+        Line::from(vec![Span::styled("  /attach           ", k), Span::styled("Attach custom CLI agent", d)]),
+        Line::from(vec![Span::styled("  /detach <name>    ", k), Span::styled("Remove an attached agent", d)]),
+        Line::from(vec![Span::styled("  /tty (Ctrl+O)     ", k), Span::styled("Drop into active provider native TTY", d)]),
+        Line::from(vec![Span::styled("  /new (Ctrl+N)     ", k), Span::styled("Start fresh conversation (reset context)", d)]),
+        Line::from(vec![Span::styled("  /clear (Ctrl+L)   ", k), Span::styled("Clear conversation view", d)]),
+        Line::from(vec![Span::styled("  /reload (Ctrl+R)  ", k), Span::styled("Reload config & rediscover models", d)]),
+        Line::from(vec![Span::styled("  /quit (Ctrl+Q)    ", k), Span::styled("Exit agentctl", d)]),
         Line::default(),
-        Line::from(Span::styled("  Press Esc or F1 to close", Style::default().fg(MUTED))),
+        Line::from(Span::styled("  Both /command and \\command work · Shift/Alt+Enter newline · Esc cancel", Style::default().fg(t.muted))),
+        Line::from(Span::styled("  Press Esc or F1 to close", Style::default().fg(t.muted))),
     ];
     let modal = Paragraph::new(rows).block(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(ACCENT))
+            .border_style(Style::default().fg(t.accent))
             .title(Span::styled(
                 " agentctl help ",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             )),
     );
     f.render_widget(modal, popup);
@@ -1978,7 +2367,18 @@ mod tests {
 
         app.input.clear();
         app.cursor = 0;
-        app.insert_str("\\ag");
-        assert_eq!(app.slash_matches()[0].cmd, "/agent");
+        app.insert_str("\\th");
+        assert_eq!(app.slash_matches()[0].cmd, "/theme");
+    }
+
+    #[test]
+    fn theme_preview_and_revert_work() {
+        let mut app = AppState::new(RegistryConfig::default());
+        assert_eq!(app.theme.id, "terminal");
+        app.open_theme_picker();
+        handle_theme_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.theme.id, "tokyo-night");
+        handle_theme_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.theme.id, "terminal");
     }
 }

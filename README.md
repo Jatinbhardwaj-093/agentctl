@@ -64,25 +64,28 @@ prompt_mode = "flag" # "argv" | "flag" | "stdin"
 prompt_flag = "-p"
 ```
 
-## TUI Keybindings & Commands
+## TUI Commands & Keybindings
 
-Clean Antigravity-style unified chat: no cluttered top tabs, continuous shared context across every provider/model switch.
+Clean Antigravity-style unified chat: no cluttered top tabs, continuous shared context across every provider/model switch. Both `/` and `\` prefixes work for all commands.
 
 | Command / Key | Action |
 |---|---|
 | `/agent` (`Ctrl+P` / `F2`) | Open searchable picker of all discovered providers, models & sub-agents |
+| `/theme` (`Ctrl+T` / `F3`) | Live-preview theme picker (persisted in `agents.toml`) |
+| `/status` | Show active provider, model, theme, and context stats |
+| `/doctor` | Check config path and detected provider CLIs |
+| `/context` | Inspect rolling conversation context usage |
+| `/export [path]` | Export conversation to markdown |
+| `/attach` | Attach custom CLI agent (`name=command [args...]`) |
+| `/detach <name>` | Remove an attached agent |
+| `/tty` (`Ctrl+O`) | Drop into active provider's native interactive TTY |
 | `/new` (`Ctrl+N`) | Start fresh conversation (reset context) |
 | `/clear` (`Ctrl+L`) | Clear screen view |
-| `/attach` | Attach custom CLI agent (`name=command [args...]`) |
-| `/tty` (`Ctrl+O`) | Drop into active provider's native interactive TTY |
 | `/reload` (`Ctrl+R`) | Reload `agents.toml` and refresh provider model catalog |
-| `Enter` | Send message (automatically preserves context across switches) |
-| `Shift+Enter` / `Alt+Enter` | Insert newline (bracketed paste supported) |
-| `Up` / `Down` | Prompt history |
-| `PgUp` / `PgDn` / Wheel | Scroll conversation |
-| `Esc` | Cancel running turn or close overlay |
-| `F1` | Open help overlay |
-| `Ctrl+Q` / `Ctrl+C` | Quit |
+| `/help` (`F1`) | Open help overlay |
+| `/quit` (`Ctrl+Q` / `Ctrl+C`) | Exit `agentctl` |
+
+Themes included: `terminal` (default, inherits your terminal's original ANSI colors), `tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `dracula`, `solarized-dark`, and `light`.
 
 Dynamic discovery automatically loads models/agents from your logged-in CLIs:
 - `agy`: `agy models` and `agy agents`

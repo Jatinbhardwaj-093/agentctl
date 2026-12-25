@@ -86,6 +86,7 @@ impl AgentSpec {
     }
 
     /// Build argv and optional stdin payload for a non-interactive prompt run.
+    #[allow(dead_code)]
     pub fn build_run_invocation(&self, prompt: &str, extra_args: &[String]) -> (Vec<String>, Option<String>) {
         self.build_run_invocation_with_selection(prompt, None, None, extra_args)
     }
@@ -168,6 +169,8 @@ impl AgentSpec {
 pub struct RegistryConfig {
     #[serde(default)]
     pub default_agent: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
     #[serde(default)]
@@ -182,6 +185,7 @@ impl Default for RegistryConfig {
     fn default() -> Self {
         Self {
             default_agent: None,
+            theme: Some("terminal".to_string()),
             timeout_secs: default_timeout_secs(),
             agents: builtin_presets(),
         }

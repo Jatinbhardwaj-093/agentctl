@@ -1,6 +1,7 @@
 mod catalog;
 mod config;
 mod runner;
+mod theme;
 mod tui;
 
 use anyhow::{Context, Result, bail};
