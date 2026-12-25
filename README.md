@@ -73,6 +73,9 @@ Clean Antigravity-style unified chat: no cluttered top tabs, continuous shared c
 | `/agent` (`Ctrl+P` / `F2`) | Open searchable picker (`←`/`→` switches model effort tier inline) |
 | `/effort [level]` (`Shift+Tab`) | Adjust reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`) |
 | `/theme` (`Ctrl+T` / `F3`) | Live-preview theme picker (persisted in `agents.toml`) |
+| `/memory [add <note>\|clear]` | Shared project memory injected across every model/provider |
+| `/skills [name]` | Discover & toggle shared `SKILL.md` skills (reads `~/.agents/skills` & Antigravity skills) |
+| `/sessions [id]` | Auto-saved cross-model conversations; list or resume anytime |
 | `/status` | Show active provider, model, theme, and context stats |
 | `/doctor` | Check config path and detected provider CLIs |
 | `/context` | Inspect rolling conversation context usage |

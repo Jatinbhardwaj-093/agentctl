@@ -1,5 +1,6 @@
 mod catalog;
 mod config;
+mod memory;
 mod runner;
 mod theme;
 mod tui;

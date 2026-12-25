@@ -1,5 +1,6 @@
 use crate::catalog::{CatalogEntry, EntryKind, load_instant_catalog, refresh_catalog};
 use crate::config::{AgentSpec, PromptMode, RegistryConfig, config_path};
+use crate::memory::{self, SavedSession, Skill, StoredMessage};
 use crate::runner::{RunOptions, RunResult, StreamEvent, exec_interactive, run_agent};
 use crate::theme::{self, THEMES, Theme};
 use anyhow::Result;
@@ -49,6 +50,18 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd {
         cmd: "/theme",
         desc: "Switch TUI theme (includes native terminal theme)",
+    },
+    SlashCmd {
+        cmd: "/memory",
+        desc: "View/add/clear shared project memory",
+    },
+    SlashCmd {
+        cmd: "/skills",
+        desc: "List or toggle shared skills across all models",
+    },
+    SlashCmd {
+        cmd: "/sessions",
+        desc: "List or resume saved conversations",
     },
     SlashCmd {
         cmd: "/status",
@@ -156,6 +169,10 @@ struct AppState {
     catalog: Vec<CatalogEntry>,
     catalog_refreshing: bool,
     active: CatalogEntry,
+    project: String,
+    session_id: String,
+    skills: Vec<Skill>,
+    active_skills: Vec<String>,
     messages: Vec<ChatMessage>,
     running: Option<RunningJob>,
     input: String,
@@ -203,6 +220,9 @@ impl AppState {
                 selected_effort: None,
             });
 
+        let project = memory::current_project_name();
+        let skills = memory::discover_skills();
+
         Self {
             config,
             theme: active_theme,
@@ -211,6 +231,10 @@ impl AppState {
             catalog,
             catalog_refreshing: true,
             active,
+            project,
+            session_id: memory::new_session_id(),
+            skills,
+            active_skills: Vec::new(),
             messages: Vec::new(),
             running: None,
             input: String::new(),
@@ -237,6 +261,78 @@ impl AppState {
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast_msg = msg.into();
         self.toast_until = Some(Instant::now() + Duration::from_secs(4));
+    }
+
+    fn persist_session(&self) {
+        let user_msgs: Vec<&ChatMessage> = self
+            .messages
+            .iter()
+            .filter(|m| m.role == MsgRole::User)
+            .collect();
+        if user_msgs.is_empty() {
+            return;
+        }
+        let title = user_msgs[0]
+            .content
+            .lines()
+            .next()
+            .unwrap_or("conversation")
+            .chars()
+            .take(60)
+            .collect::<String>();
+        let messages = self
+            .messages
+            .iter()
+            .filter(|m| !m.streaming)
+            .map(|m| StoredMessage {
+                role: match m.role {
+                    MsgRole::User => "user",
+                    MsgRole::Assistant => "assistant",
+                    MsgRole::System => "system",
+                }
+                .to_string(),
+                provider: m.provider.clone(),
+                model_label: m.model_label.clone(),
+                content: m.content.clone(),
+                stderr: m.stderr.clone(),
+                duration_ms: m.duration_ms,
+                exit_code: m.exit_code,
+            })
+            .collect();
+        let sess = SavedSession {
+            id: self.session_id.clone(),
+            project: self.project.clone(),
+            title,
+            updated_at: memory::now_unix(),
+            active_skills: self.active_skills.clone(),
+            messages,
+        };
+        let _ = memory::save_session(&sess);
+    }
+
+    fn restore_session(&mut self, sess: SavedSession) {
+        self.cancel_running();
+        self.session_id = sess.id;
+        self.active_skills = sess.active_skills;
+        self.messages = sess
+            .messages
+            .into_iter()
+            .map(|m| ChatMessage {
+                role: match m.role.as_str() {
+                    "user" => MsgRole::User,
+                    "assistant" => MsgRole::Assistant,
+                    _ => MsgRole::System,
+                },
+                provider: m.provider,
+                model_label: m.model_label,
+                content: m.content,
+                stderr: m.stderr,
+                duration_ms: m.duration_ms,
+                exit_code: m.exit_code,
+                streaming: false,
+            })
+            .collect();
+        self.auto_scroll = true;
     }
 
     fn active_toast(&self) -> Option<&str> {
@@ -796,6 +892,7 @@ fn handle_stream_event(app: &mut AppState, ev: StreamEvent) {
                         .push_str(&format!("[timeout after {}]", fmt_duration(res.duration_ms)));
                 }
             }
+            app.persist_session();
         }
     }
 }
@@ -824,7 +921,30 @@ fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<A
 
     app.cancel_running();
 
-    let contextual_prompt = build_contextual_prompt(&app.messages, &prompt, MAX_CONTEXT_CHARS);
+    let mut contextual_prompt = build_contextual_prompt(&app.messages, &prompt, MAX_CONTEXT_CHARS);
+    let proj_mem = memory::load_project_memory(&app.project);
+    let active_skill_blocks: Vec<String> = app
+        .skills
+        .iter()
+        .filter(|s| app.active_skills.iter().any(|n| n.eq_ignore_ascii_case(&s.name)))
+        .map(|s| format!("### Skill: {}\n{}", s.name, s.content.trim()))
+        .collect();
+
+    if !proj_mem.trim().is_empty() || !active_skill_blocks.is_empty() {
+        let mut prefix = String::new();
+        if !proj_mem.trim().is_empty() {
+            let mem_slice: String = proj_mem.chars().take(4000).collect();
+            prefix.push_str("<project_memory>\n");
+            prefix.push_str(mem_slice.trim());
+            prefix.push_str("\n</project_memory>\n\n");
+        }
+        if !active_skill_blocks.is_empty() {
+            prefix.push_str("<active_skills>\n");
+            prefix.push_str(&active_skill_blocks.join("\n\n"));
+            prefix.push_str("\n</active_skills>\n\n");
+        }
+        contextual_prompt = format!("{prefix}{contextual_prompt}");
+    }
     let model = app.active.model_arg().map(|s| s.to_string());
     let agent_id = app.active.agent_arg().map(|s| s.to_string());
     let effort = app.active.effort_arg().map(|s| s.to_string());
@@ -987,6 +1107,101 @@ fn handle_submit(
                 app.open_theme_picker();
                 return Ok(false);
             }
+            "/memory" | "/mem" => {
+                if let Some(note) = arg.strip_prefix("add ").map(str::trim) {
+                    if !note.is_empty() {
+                        match memory::append_project_memory(&app.project, note) {
+                            Ok(p) => app.push_system_note(format!("Saved to {}:\n- {note}", p.display())),
+                            Err(e) => app.set_toast(format!("Memory save failed: {e}")),
+                        }
+                    }
+                } else if arg.eq_ignore_ascii_case("clear") {
+                    match memory::clear_project_memory(&app.project) {
+                        Ok(p) => app.push_system_note(format!("Cleared {}", p.display())),
+                        Err(e) => app.set_toast(format!("Memory clear failed: {e}")),
+                    }
+                } else {
+                    let mem = memory::load_project_memory(&app.project);
+                    let p = memory::memory_path(&app.project)
+                        .map(|x| x.display().to_string())
+                        .unwrap_or_default();
+                    if mem.trim().is_empty() {
+                        app.push_system_note(format!(
+                            "No memory yet for '{}' ({p}). Use `/memory add <note>`.",
+                            app.project
+                        ));
+                    } else {
+                        app.push_system_note(format!("Memory [{}] ({p}):\n{}", app.project, mem.trim()));
+                    }
+                }
+                return Ok(false);
+            }
+            "/skills" | "/skill" => {
+                app.skills = memory::discover_skills();
+                if arg.is_empty() {
+                    if app.skills.is_empty() {
+                        app.push_system_note("No skills found in ~/.config/agentctl/skills, ~/.agents/skills, or ~/.gemini/antigravity-cli/skills.");
+                    } else {
+                        let mut lines = vec!["Shared skills (use `/skills <name>` to toggle):".to_string()];
+                        for s in &app.skills {
+                            let mark = if app.active_skills.iter().any(|n| n.eq_ignore_ascii_case(&s.name)) {
+                                "[ON ]"
+                            } else {
+                                "[   ]"
+                            };
+                            let desc = if s.description.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" - {}", s.description.chars().take(72).collect::<String>())
+                            };
+                            lines.push(format!("  {mark} {}{desc}", s.name));
+                        }
+                        app.push_system_note(lines.join("\n"));
+                    }
+                } else if let Some(skill) = app
+                    .skills
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(arg))
+                    .cloned()
+                {
+                    if let Some(pos) = app
+                        .active_skills
+                        .iter()
+                        .position(|n| n.eq_ignore_ascii_case(&skill.name))
+                    {
+                        app.active_skills.remove(pos);
+                        app.set_toast(format!("Skill '{}' disabled", skill.name));
+                    } else {
+                        app.active_skills.push(skill.name.clone());
+                        app.set_toast(format!("Skill '{}' active for all models", skill.name));
+                    }
+                } else {
+                    app.set_toast(format!("Skill '{arg}' not found"));
+                }
+                return Ok(false);
+            }
+            "/sessions" | "/session" => {
+                let sessions = memory::list_sessions();
+                if arg.is_empty() {
+                    if sessions.is_empty() {
+                        app.push_system_note("No saved sessions yet.");
+                    } else {
+                        let mut lines = vec!["Saved sessions (use `/sessions <id>` to resume):".to_string()];
+                        for s in sessions.iter().take(12) {
+                            let cur = if s.id == app.session_id { " *" } else { "" };
+                            lines.push(format!("  {} [{}]{cur} · {}", s.id, s.project, s.title));
+                        }
+                        app.push_system_note(lines.join("\n"));
+                    }
+                } else if let Some(found) = sessions.into_iter().find(|s| s.id == arg || s.id.ends_with(arg)) {
+                    let title = found.title.clone();
+                    app.restore_session(found);
+                    app.set_toast(format!("Resumed: {title}"));
+                } else {
+                    app.set_toast(format!("Session '{arg}' not found"));
+                }
+                return Ok(false);
+            }
             "/status" => {
                 let cfg_path = config_path()
                     .map(|p| p.display().to_string())
@@ -1064,6 +1279,7 @@ fn handle_submit(
             "/new" | "/reset" => {
                 app.cancel_running();
                 app.messages.clear();
+                app.session_id = memory::new_session_id();
                 app.scroll = 0;
                 app.max_scroll = 0;
                 app.auto_scroll = true;
@@ -1228,6 +1444,7 @@ fn handle_key(
         KeyCode::Char('n') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.cancel_running();
             app.messages.clear();
+            app.session_id = memory::new_session_id();
             app.scroll = 0;
             app.max_scroll = 0;
             app.auto_scroll = true;
@@ -1767,20 +1984,18 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
     };
     let slash_height = slash_matches.len().min(7) as u16;
 
-    let inner_prompt_w = area.width.saturating_sub(2) as usize;
+    // 2 cols reserved for the leading `> ` prompt glyph.
+    let inner_prompt_w = area.width.saturating_sub(3) as usize;
     let (wrapped_input, cursor_row, cursor_col) =
         wrap_input(&app.input, app.cursor, inner_prompt_w.max(1));
     let prompt_lines_height = wrapped_input.len().clamp(1, 5) as u16;
 
-    let mut constraints = vec![
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(6),
-    ];
+    let mut constraints = vec![Constraint::Min(4)];
     if slash_height > 0 {
         constraints.push(Constraint::Length(slash_height + 2));
     }
-    constraints.push(Constraint::Length(prompt_lines_height + 2));
+    // 1 line hairline divider + 1..5 input lines (no heavy 4-sided box).
+    constraints.push(Constraint::Length(prompt_lines_height + 1));
     constraints.push(Constraint::Length(1));
 
     let root = Layout::default()
@@ -1788,16 +2003,13 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
         .constraints(constraints)
         .split(area);
 
-    let header_rect = root[0];
-    let div_rect = root[1];
-    let chat_rect = root[2];
+    let chat_rect = root[0];
     let (slash_rect, prompt_rect, footer_rect) = if slash_height > 0 {
-        (Some(root[3]), root[4], root[5])
+        (Some(root[1]), root[2], root[3])
     } else {
-        (None, root[3], root[4])
+        (None, root[1], root[2])
     };
 
-    draw_header(f, app, header_rect, div_rect);
     draw_chat(f, app, chat_rect);
 
     if let Some(s_rect) = slash_rect {
@@ -1816,67 +2028,9 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
     }
 }
 
-fn draw_header(f: &mut ratatui::Frame, app: &AppState, header: Rect, divider: Rect) {
-    let t = app.theme;
-    let left_label = " ◆ agentctl";
-    let turns = app.context_turns();
-    let active_dot = if app.running.is_some() {
-        SPINNER[app.tick_count % SPINNER.len()]
-    } else if app.active.available {
-        "●"
-    } else {
-        "○"
-    };
-    let dot_color = if app.running.is_some() {
-        t.amber
-    } else if app.active.available {
-        t.green
-    } else {
-        t.muted
-    };
-
-    let sync_tag = if app.catalog_refreshing {
-        format!("  {} syncing", SPINNER[app.tick_count % SPINNER.len()])
-    } else {
-        String::new()
-    };
-
-    let right_text = format!(
-        "{} {}{sync_tag}  ",
-        app.active.display_title(),
-        if turns > 0 {
-            format!("· ctx {turns}")
-        } else {
-            format!("· {} ready", app.available_provider_count())
-        }
-    );
-
-    let pad = header
-        .width
-        .saturating_sub((left_label.chars().count() + 2 + right_text.chars().count()) as u16);
-
-    let line = Line::from(vec![
-        Span::styled(
-            left_label,
-            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" ".repeat(pad as usize)),
-        Span::styled(format!("{active_dot} "), Style::default().fg(dot_color)),
-        Span::styled(right_text, Style::default().fg(t.text_dim)),
-    ]);
-    f.render_widget(Paragraph::new(line), header);
-
-    let rule = "─".repeat(divider.width as usize);
-    f.render_widget(
-        Paragraph::new(Span::styled(rule, Style::default().fg(t.muted))),
-        divider,
-    );
-}
-
 fn draw_chat(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
     let t = app.theme;
     if app.messages.is_empty() {
-        let ready = app.available_provider_count();
         let welcome = vec![
             Line::default(),
             Line::from(Span::styled(
@@ -1884,33 +2038,9 @@ fn draw_chat(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
                 Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                format!(
-                    "  Unified multi-agent chat · {ready} provider(s) ready · {} model(s) · theme: {}",
-                    app.catalog.len(),
-                    t.name
-                ),
-                Style::default().fg(t.text_dim),
+                "    Ask anything, or type /help",
+                Style::default().fg(t.muted),
             )),
-            Line::default(),
-            Line::from(vec![
-                Span::styled("  Active: ", Style::default().fg(t.muted)),
-                Span::styled(
-                    app.active.display_title(),
-                    Style::default()
-                        .fg(t.text_strong)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::default(),
-            Line::from(vec![
-                Span::styled("  Commands: ", Style::default().fg(t.muted)),
-                Span::styled("/agent", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-                Span::styled(" switch model  ·  ", Style::default().fg(t.muted)),
-                Span::styled("/theme", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-                Span::styled(" change theme  ·  ", Style::default().fg(t.muted)),
-                Span::styled("/help", Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
-                Span::styled(" all commands", Style::default().fg(t.muted)),
-            ]),
         ];
         f.render_widget(Paragraph::new(welcome).wrap(Wrap { trim: false }), area);
         app.max_scroll = 0;
@@ -2007,52 +2137,77 @@ fn draw_prompt_box(
     cursor_col: usize,
 ) {
     let t = app.theme;
-    let visible_rows = area.height.saturating_sub(2) as usize;
+    let rule_area = Rect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: 1,
+    };
+    let rule_color = if app.overlay == Overlay::None {
+        t.muted
+    } else {
+        t.bg_surface
+    };
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(area.width as usize),
+            Style::default().fg(rule_color),
+        )),
+        rule_area,
+    );
+
+    let input_area = Rect {
+        x: area.x,
+        y: area.y + 1,
+        width: area.width,
+        height: area.height.saturating_sub(1),
+    };
+    let visible_rows = input_area.height as usize;
     let start_row = if cursor_row >= visible_rows {
         cursor_row - visible_rows + 1
     } else {
         0
     };
 
-    let display_lines: Vec<Line> = if app.input.is_empty() {
-        vec![Line::from(Span::styled(
-            format!(
-                "Message {} · /agent switch · /theme colors...",
-                app.active.display_title()
-            ),
-            Style::default().fg(t.muted),
-        ))]
-    } else {
-        wrapped
-            .iter()
-            .skip(start_row)
-            .take(visible_rows)
-            .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(t.text_strong))))
-            .collect()
-    };
-
-    let border_color = if app.overlay == Overlay::None {
+    let glyph_color = if app.overlay == Overlay::None {
         t.accent
     } else {
         t.muted
     };
 
-    let input_box = Paragraph::new(display_lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(border_color))
-            .title(Span::styled(
-                format!(" > {} ", app.active.display_title()),
-                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-            )),
-    );
-    f.render_widget(input_box, area);
+    let display_lines: Vec<Line> = if app.input.is_empty() {
+        vec![Line::from(vec![
+            Span::styled(
+                "> ",
+                Style::default().fg(glyph_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("", Style::default().fg(t.text_strong)),
+        ])]
+    } else {
+        wrapped
+            .iter()
+            .enumerate()
+            .skip(start_row)
+            .take(visible_rows)
+            .map(|(i, l)| {
+                let prefix = if i == 0 { "> " } else { "  " };
+                Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default().fg(glyph_color).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(l.as_str(), Style::default().fg(t.text_strong)),
+                ])
+            })
+            .collect()
+    };
+
+    f.render_widget(Paragraph::new(display_lines), input_area);
 
     if app.overlay == Overlay::None {
-        let max_x = area.x + area.width.saturating_sub(2);
-        let cx = (area.x + 1 + cursor_col as u16).min(max_x);
-        let cy = area.y + 1 + (cursor_row.saturating_sub(start_row)) as u16;
+        let max_x = input_area.x + input_area.width.saturating_sub(1);
+        let cx = (input_area.x + 2 + cursor_col as u16).min(max_x);
+        let cy = input_area.y + (cursor_row.saturating_sub(start_row)) as u16;
         f.set_cursor_position(Position::new(cx, cy));
     }
 }
@@ -2068,27 +2223,39 @@ fn draw_footer(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
         return;
     }
 
-    let k = Style::default().fg(t.text_dim).add_modifier(Modifier::BOLD);
-    let d = Style::default().fg(t.muted);
-    let esc_label = if app.running.is_some() { "cancel" } else { "idle" };
+    let dot = if app.running.is_some() {
+        SPINNER[app.tick_count % SPINNER.len()]
+    } else if app.active.available {
+        "●"
+    } else {
+        "○"
+    };
+    let dot_color = if app.running.is_some() {
+        t.amber
+    } else if app.active.available {
+        t.green
+    } else {
+        t.muted
+    };
+
+    let mut left_text = app.active.display_title();
+    let turns = app.context_turns();
+    if turns > 0 {
+        left_text.push_str(&format!(" · {turns}"));
+    }
+    if app.catalog_refreshing {
+        left_text.push_str(&format!("  {}", SPINNER[app.tick_count % SPINNER.len()]));
+    }
+
+    let right_text = "/help ";
+    let used = 2 + left_text.chars().count() + right_text.chars().count();
+    let pad = (area.width as usize).saturating_sub(used);
 
     let line = Line::from(vec![
-        Span::styled(" /agent", k),
-        Span::styled(" switch  ", d),
-        Span::styled("Shift+Tab", k),
-        Span::styled(" effort  ", d),
-        Span::styled("/theme", k),
-        Span::styled(" theme  ", d),
-        Span::styled("/new", k),
-        Span::styled(" reset  ", d),
-        Span::styled("Ctrl+O", k),
-        Span::styled(" tty  ", d),
-        Span::styled("Esc", k),
-        Span::styled(format!(" {esc_label}  "), d),
-        Span::styled("F1", k),
-        Span::styled(" help  ", d),
-        Span::styled("Ctrl+D/Z", k),
-        Span::styled(" quit", d),
+        Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
+        Span::styled(left_text, Style::default().fg(t.text_dim)),
+        Span::raw(" ".repeat(pad)),
+        Span::styled(right_text, Style::default().fg(t.muted)),
     ]);
     f.render_widget(Paragraph::new(line), area);
 }
@@ -2389,15 +2556,16 @@ fn draw_help_modal(f: &mut ratatui::Frame, t: &Theme, area: Rect) {
         Line::from(vec![Span::styled("  /agent (Ctrl+P)   ", k), Span::styled("Search & switch model (←/→ effort)", d)]),
         Line::from(vec![Span::styled("  /effort (Sh+Tab)  ", k), Span::styled("Adjust reasoning effort for active model", d)]),
         Line::from(vec![Span::styled("  /theme (Ctrl+T)   ", k), Span::styled("Pick theme w/ live preview (incl. native)", d)]),
+        Line::from(vec![Span::styled("  /memory [add|clr] ", k), Span::styled("Shared project memory across all models", d)]),
+        Line::from(vec![Span::styled("  /skills [name]    ", k), Span::styled("List or toggle shared SKILL.md skills", d)]),
+        Line::from(vec![Span::styled("  /sessions [id]    ", k), Span::styled("List or resume saved conversations", d)]),
         Line::from(vec![Span::styled("  /status           ", k), Span::styled("Show active model, theme & context stats", d)]),
         Line::from(vec![Span::styled("  /doctor           ", k), Span::styled("Check config & detected provider CLIs", d)]),
         Line::from(vec![Span::styled("  /context          ", k), Span::styled("Inspect rolling context window usage", d)]),
         Line::from(vec![Span::styled("  /export [path]    ", k), Span::styled("Save conversation as markdown", d)]),
-        Line::from(vec![Span::styled("  /attach           ", k), Span::styled("Attach custom CLI agent", d)]),
-        Line::from(vec![Span::styled("  /detach <name>    ", k), Span::styled("Remove an attached agent", d)]),
+        Line::from(vec![Span::styled("  /attach / /detach ", k), Span::styled("Attach or remove custom CLI agents", d)]),
         Line::from(vec![Span::styled("  /tty (Ctrl+O)     ", k), Span::styled("Drop into active provider native TTY", d)]),
-        Line::from(vec![Span::styled("  /new (Ctrl+N)     ", k), Span::styled("Start fresh conversation (reset context)", d)]),
-        Line::from(vec![Span::styled("  /clear (Ctrl+L)   ", k), Span::styled("Clear conversation view", d)]),
+        Line::from(vec![Span::styled("  /new / /clear     ", k), Span::styled("New conversation or clear view", d)]),
         Line::from(vec![Span::styled("  /reload (Ctrl+R)  ", k), Span::styled("Reload config & rediscover models", d)]),
         Line::from(vec![Span::styled("  /quit (Ctrl+D/Z)  ", k), Span::styled("Exit agentctl (Ctrl+Q/C also work)", d)]),
         Line::default(),
