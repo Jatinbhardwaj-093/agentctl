@@ -83,7 +83,7 @@ Clean Antigravity-style unified chat: no cluttered top tabs, continuous shared c
 | `/clear` (`Ctrl+L`) | Clear screen view |
 | `/reload` (`Ctrl+R`) | Reload `agents.toml` and refresh provider model catalog |
 | `/help` (`F1`) | Open help overlay |
-| `/quit` (`Ctrl+Q` / `Ctrl+C`) | Exit `agentctl` |
+| `/quit` (`Ctrl+D` / `Ctrl+Z` / `Ctrl+Q` / `Ctrl+C`) | Exit `agentctl` |
 
 Themes included: `terminal` (default, inherits your terminal's original ANSI colors), `tokyo-night`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `dracula`, `solarized-dark`, and `light`.
 

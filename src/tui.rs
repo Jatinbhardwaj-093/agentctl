@@ -667,7 +667,13 @@ async fn tui_loop(
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         if key.modifiers.contains(KeyModifiers::CONTROL)
-                            && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('q'))
+                            && matches!(
+                                key.code,
+                                KeyCode::Char('c')
+                                    | KeyCode::Char('q')
+                                    | KeyCode::Char('d')
+                                    | KeyCode::Char('z')
+                            )
                         {
                             app.cancel_running();
                             break;
@@ -2002,7 +2008,7 @@ fn draw_footer(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
         Span::styled(format!(" {esc_label}  "), d),
         Span::styled("F1", k),
         Span::styled(" help  ", d),
-        Span::styled("Ctrl+Q", k),
+        Span::styled("Ctrl+D/Z", k),
         Span::styled(" quit", d),
     ]);
     f.render_widget(Paragraph::new(line), area);
@@ -2283,7 +2289,7 @@ fn draw_help_modal(f: &mut ratatui::Frame, t: &Theme, area: Rect) {
         Line::from(vec![Span::styled("  /new (Ctrl+N)     ", k), Span::styled("Start fresh conversation (reset context)", d)]),
         Line::from(vec![Span::styled("  /clear (Ctrl+L)   ", k), Span::styled("Clear conversation view", d)]),
         Line::from(vec![Span::styled("  /reload (Ctrl+R)  ", k), Span::styled("Reload config & rediscover models", d)]),
-        Line::from(vec![Span::styled("  /quit (Ctrl+Q)    ", k), Span::styled("Exit agentctl", d)]),
+        Line::from(vec![Span::styled("  /quit (Ctrl+D/Z)  ", k), Span::styled("Exit agentctl (Ctrl+Q/C also work)", d)]),
         Line::default(),
         Line::from(Span::styled("  Both /command and \\command work · Shift/Alt+Enter newline · Esc cancel", Style::default().fg(t.muted))),
         Line::from(Span::styled("  Press Esc or F1 to close", Style::default().fg(t.muted))),
