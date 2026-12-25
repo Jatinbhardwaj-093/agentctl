@@ -1,3 +1,4 @@
+mod catalog;
 mod config;
 mod runner;
 mod tui;
@@ -83,6 +84,12 @@ enum Commands {
         agent: String,
         /// Prompt text (reads stdin if omitted and piped)
         prompt: Vec<String>,
+        /// Model slug override (e.g. gpt-5.5, gemini-helium-high)
+        #[arg(long, short)]
+        model: Option<String>,
+        /// Sub-agent ID override (e.g. for agy --agent)
+        #[arg(long)]
+        agent_id: Option<String>,
         /// Working directory override
         #[arg(long)]
         cwd: Option<PathBuf>,
@@ -213,6 +220,10 @@ async fn main() -> Result<()> {
                 interactive_args: vec![],
                 prompt_mode: mode.into(),
                 prompt_flag,
+                model_flag: None,
+                agent_flag: None,
+                default_model: None,
+                models: vec![],
                 workdir: None,
                 env: BTreeMap::new(),
                 description: desc,
@@ -242,6 +253,8 @@ async fn main() -> Result<()> {
         Some(Commands::Run {
             agent,
             prompt,
+            model,
+            agent_id,
             cwd,
             timeout,
             json,
@@ -252,6 +265,8 @@ async fn main() -> Result<()> {
             let opts = RunOptions {
                 cwd,
                 timeout: Duration::from_secs(timeout.unwrap_or(cfg.timeout_secs)),
+                model,
+                agent_id,
                 extra_args: extra,
                 env: BTreeMap::new(),
             };
@@ -317,6 +332,8 @@ async fn main() -> Result<()> {
             let opts = RunOptions {
                 cwd,
                 timeout: Duration::from_secs(timeout.unwrap_or(cfg.timeout_secs)),
+                model: None,
+                agent_id: None,
                 extra_args: vec![],
                 env: BTreeMap::new(),
             };

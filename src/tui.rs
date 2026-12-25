@@ -1,9 +1,10 @@
+use crate::catalog::{CatalogEntry, EntryKind, load_instant_catalog, refresh_catalog};
 use crate::config::{AgentSpec, PromptMode, RegistryConfig};
 use crate::runner::{RunOptions, RunResult, StreamEvent, exec_interactive, run_agent};
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -12,7 +13,7 @@ use crossterm::terminal::{
 use futures::StreamExt;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
 
-// Tokyo Night inspired palette
+// Tokyo Night inspired palette matching Antigravity's clean dark terminal aesthetic
 const ACCENT: Color = Color::Rgb(125, 207, 255);
 const GREEN: Color = Color::Rgb(158, 206, 106);
 const AMBER: Color = Color::Rgb(224, 175, 104);
@@ -35,26 +36,69 @@ const TEAL: Color = Color::Rgb(115, 218, 202);
 const MUTED: Color = Color::Rgb(86, 95, 137);
 const TEXT: Color = Color::Rgb(192, 202, 245);
 const TEXT_DIM: Color = Color::Rgb(130, 140, 180);
-const BG_ACTIVE: Color = Color::Rgb(26, 27, 38);
 const BG_SURFACE: Color = Color::Rgb(36, 40, 59);
+const BG_SELECT: Color = Color::Rgb(45, 53, 80);
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const MAX_CONTEXT_CHARS: usize = 24_000;
+
+struct SlashCmd {
+    cmd: &'static str,
+    desc: &'static str,
+}
+
+const SLASH_COMMANDS: &[SlashCmd] = &[
+    SlashCmd {
+        cmd: "/agent",
+        desc: "Switch provider / model / agent (keeps context)",
+    },
+    SlashCmd {
+        cmd: "/new",
+        desc: "Start fresh conversation (reset context)",
+    },
+    SlashCmd {
+        cmd: "/clear",
+        desc: "Clear screen messages",
+    },
+    SlashCmd {
+        cmd: "/attach",
+        desc: "Attach custom CLI agent (name=cmd [args...])",
+    },
+    SlashCmd {
+        cmd: "/tty",
+        desc: "Drop into active provider native interactive TTY",
+    },
+    SlashCmd {
+        cmd: "/reload",
+        desc: "Reload agents.toml and refresh models",
+    },
+    SlashCmd {
+        cmd: "/help",
+        desc: "Show shortcuts and commands",
+    },
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum LogKind {
-    Prompt,
-    Stdout,
-    Stderr,
+enum MsgRole {
+    User,
+    Assistant,
     System,
 }
 
 #[derive(Debug, Clone)]
-struct LogEntry {
-    kind: LogKind,
-    text: String,
+struct ChatMessage {
+    role: MsgRole,
+    provider: String,
+    model_label: String,
+    content: String,
+    stderr: String,
+    duration_ms: Option<u128>,
+    exit_code: Option<i32>,
+    streaming: bool,
 }
 
 struct RunningJob {
+    msg_index: usize,
     started_at: Instant,
     abort: AbortHandle,
 }
@@ -62,166 +106,116 @@ struct RunningJob {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Overlay {
     None,
+    AgentPicker,
     Attach,
     Help,
 }
 
+enum AppEvent {
+    Stream(StreamEvent),
+    CatalogUpdated(Vec<CatalogEntry>),
+}
+
+enum PickerRow {
+    Header { provider: String, available: bool, count: usize },
+    Item(usize), // index into `catalog`
+}
+
 struct AppState {
     config: RegistryConfig,
-    agent_names: Vec<String>,
-    selected: usize,
-    logs: BTreeMap<String, Vec<LogEntry>>,
-    running: BTreeMap<String, RunningJob>,
-    last_status: BTreeMap<String, (i32, u128)>,
+    catalog: Vec<CatalogEntry>,
+    catalog_refreshing: bool,
+    active: CatalogEntry,
+    messages: Vec<ChatMessage>,
+    running: Option<RunningJob>,
     input: String,
-    cursor: usize, // byte index in `input`
+    cursor: usize,
     history: Vec<String>,
     history_idx: Option<usize>,
     overlay: Overlay,
+    picker_query: String,
+    picker_selected: usize,
+    picker_scroll: usize,
     attach_input: String,
     attach_cursor: usize,
-    split_view: bool,
     scroll: usize,
     max_scroll: usize,
     auto_scroll: bool,
-    status_msg: String,
-    status_until: Option<Instant>,
-    pill_rects: Vec<(Rect, usize)>,
-    output_area: Rect,
+    toast_msg: String,
+    toast_until: Option<Instant>,
     tick_count: usize,
 }
 
 impl AppState {
     fn new(config: RegistryConfig) -> Self {
-        let agent_names = sorted_agent_names(&config);
-        let mut logs = BTreeMap::new();
-        for name in &agent_names {
-            let spec = &config.agents[name];
-            let status = if spec.is_available() {
-                format!("Ready: `{}` ({})", name, spec.command)
-            } else {
-                format!("Missing binary: `{}` (install or attach another)", spec.command)
-            };
-            logs.insert(
-                name.clone(),
-                vec![LogEntry {
-                    kind: LogKind::System,
-                    text: status,
-                }],
-            );
-        }
-
-        let selected = agent_names
+        let catalog = load_instant_catalog(&config);
+        let active = catalog
             .iter()
-            .position(|n| config.agents[n].is_available())
-            .unwrap_or(0);
+            .find(|e| e.available)
+            .cloned()
+            .or_else(|| catalog.first().cloned())
+            .unwrap_or(CatalogEntry {
+                provider: "none".into(),
+                id: None,
+                label: "no agent".into(),
+                kind: EntryKind::Default,
+                available: false,
+                source: None,
+            });
 
         Self {
             config,
-            agent_names,
-            selected,
-            logs,
-            running: BTreeMap::new(),
-            last_status: BTreeMap::new(),
+            catalog,
+            catalog_refreshing: true,
+            active,
+            messages: Vec::new(),
+            running: None,
             input: String::new(),
             cursor: 0,
             history: Vec::new(),
             history_idx: None,
             overlay: Overlay::None,
+            picker_query: String::new(),
+            picker_selected: 0,
+            picker_scroll: 0,
             attach_input: String::new(),
             attach_cursor: 0,
-            split_view: false,
             scroll: 0,
             max_scroll: 0,
             auto_scroll: true,
-            status_msg: String::new(),
-            status_until: None,
-            pill_rects: Vec::new(),
-            output_area: Rect::default(),
+            toast_msg: String::new(),
+            toast_until: None,
             tick_count: 0,
         }
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
-        self.status_msg = msg.into();
-        self.status_until = Some(Instant::now() + Duration::from_secs(4));
+        self.toast_msg = msg.into();
+        self.toast_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
     fn active_toast(&self) -> Option<&str> {
-        if let Some(until) = self.status_until
+        if let Some(until) = self.toast_until
             && Instant::now() < until
         {
-            return Some(&self.status_msg);
+            return Some(&self.toast_msg);
         }
         None
     }
 
-    fn selected_name(&self) -> Option<&str> {
-        self.agent_names.get(self.selected).map(|s| s.as_str())
-    }
-
-    fn ready_agent_names(&self) -> Vec<String> {
-        self.agent_names
+    fn context_turns(&self) -> usize {
+        self.messages
             .iter()
-            .filter(|n| {
-                self.config
-                    .agents
-                    .get(*n)
-                    .is_some_and(|s| s.is_available())
-            })
-            .cloned()
-            .collect()
+            .filter(|m| m.role == MsgRole::User)
+            .count()
     }
 
-    fn next_agent(&mut self) {
-        if !self.agent_names.is_empty() {
-            self.selected = (self.selected + 1) % self.agent_names.len();
-            self.auto_scroll = true;
-        }
-    }
-
-    fn prev_agent(&mut self) {
-        if !self.agent_names.is_empty() {
-            self.selected = if self.selected == 0 {
-                self.agent_names.len() - 1
-            } else {
-                self.selected - 1
-            };
-            self.auto_scroll = true;
-        }
-    }
-
-    fn select_index(&mut self, idx: usize) {
-        if idx < self.agent_names.len() {
-            self.selected = idx;
-            self.auto_scroll = true;
-        }
-    }
-
-    fn push_log(&mut self, agent: &str, kind: LogKind, text: String) {
-        self.logs
-            .entry(agent.to_string())
-            .or_default()
-            .push(LogEntry { kind, text });
-    }
-
-    fn refresh_names(&mut self, focus: Option<&str>) {
-        let prev = focus
-            .map(|s| s.to_string())
-            .or_else(|| self.selected_name().map(|s| s.to_string()));
-        self.agent_names = sorted_agent_names(&self.config);
-        for name in &self.agent_names {
-            self.logs.entry(name.clone()).or_default();
-        }
-        if let Some(p) = prev
-            && let Some(idx) = self.agent_names.iter().position(|n| n == &p)
-        {
-            self.selected = idx;
-            return;
-        }
-        if self.selected >= self.agent_names.len() {
-            self.selected = self.agent_names.len().saturating_sub(1);
-        }
+    fn available_provider_count(&self) -> usize {
+        self.config
+            .agents
+            .values()
+            .filter(|s| s.is_available())
+            .count()
     }
 
     fn insert_str(&mut self, s: &str) {
@@ -287,77 +281,195 @@ impl AppState {
         self.cursor = new_pos;
     }
 
-    fn mention_query(&self) -> Option<&str> {
-        let before = &self.input[..self.cursor];
-        let rest = before.strip_prefix('@')?;
-        if rest.contains(char::is_whitespace) {
-            return None;
+    fn slash_matches(&self) -> Vec<&'static SlashCmd> {
+        let trimmed = self.input.as_str();
+        let normalized = if let Some(rest) = trimmed.strip_prefix('\\') {
+            format!("/{rest}")
+        } else {
+            trimmed.to_string()
+        };
+        if !normalized.starts_with('/') || normalized.contains(char::is_whitespace) {
+            return Vec::new();
         }
-        Some(rest)
+        let q = normalized.to_lowercase();
+        SLASH_COMMANDS
+            .iter()
+            .filter(|s| s.cmd.starts_with(&q))
+            .collect()
     }
 
-    fn mention_matches(&self) -> Vec<String> {
-        let Some(query) = self.mention_query() else {
-            return Vec::new();
-        };
-        let q = query.to_lowercase();
-        let mut out = Vec::new();
-        if "all".starts_with(&q) {
-            out.push("all".to_string());
-        }
-        for name in &self.agent_names {
-            if name.to_lowercase().starts_with(&q) {
-                out.push(name.clone());
+    fn open_agent_picker(&mut self, prefill: &str) {
+        self.picker_query = prefill.to_string();
+        self.overlay = Overlay::AgentPicker;
+        self.picker_scroll = 0;
+
+        // Pre-select current active entry if visible in filtered list
+        let filtered = self.filtered_catalog_indices();
+        self.picker_selected = filtered
+            .iter()
+            .position(|&idx| self.catalog[idx] == self.active)
+            .unwrap_or(0);
+    }
+
+    fn filtered_catalog_indices(&self) -> Vec<usize> {
+        self.catalog
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.matches(&self.picker_query))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn build_picker_rows(&self) -> Vec<PickerRow> {
+        let indices = self.filtered_catalog_indices();
+        let mut groups: Vec<(String, bool, Vec<usize>)> = Vec::new();
+        for idx in indices {
+            let entry = &self.catalog[idx];
+            if let Some(last) = groups.last_mut()
+                && last.0 == entry.provider
+            {
+                last.2.push(idx);
+            } else {
+                groups.push((entry.provider.clone(), entry.available, vec![idx]));
             }
         }
-        out
-    }
 
-    fn complete_mention(&mut self) -> bool {
-        let matches = self.mention_matches();
-        if let Some(first) = matches.first() {
-            let replacement = format!("@{first} ");
-            self.input.drain(..self.cursor);
-            self.input.insert_str(0, &replacement);
-            self.cursor = replacement.len();
-            return true;
+        let mut rows = Vec::new();
+        for (provider, available, items) in groups {
+            rows.push(PickerRow::Header {
+                provider,
+                available,
+                count: items.len(),
+            });
+            for idx in items {
+                rows.push(PickerRow::Item(idx));
+            }
         }
-        false
+        rows
     }
 
-    fn cancel_selected(&mut self) -> bool {
-        let Some(name) = self.selected_name().map(|s| s.to_string()) else {
-            return false;
-        };
-        if let Some(job) = self.running.remove(&name) {
+    fn switch_to(&mut self, entry: CatalogEntry) {
+        let changed = self.active != entry;
+        let label = entry.display_title();
+        let turns = self.context_turns();
+        self.active = entry;
+        if changed && turns > 0 {
+            self.messages.push(ChatMessage {
+                role: MsgRole::System,
+                provider: self.active.provider.clone(),
+                model_label: self.active.label.clone(),
+                content: format!("Switched to {label} · keeping {turns} turn(s) of context"),
+                stderr: String::new(),
+                duration_ms: None,
+                exit_code: None,
+                streaming: false,
+            });
+            self.auto_scroll = true;
+        }
+        self.set_toast(format!("Active: {label}"));
+    }
+
+    fn cancel_running(&mut self) -> bool {
+        if let Some(job) = self.running.take() {
             job.abort.abort();
             let elapsed = job.started_at.elapsed().as_millis();
-            self.last_status.insert(name.clone(), (130, elapsed));
-            self.push_log(
-                &name,
-                LogKind::System,
-                format!("[cancelled after {}ms]", elapsed),
-            );
-            self.set_toast(format!("Cancelled '{name}'"));
+            if let Some(msg) = self.messages.get_mut(job.msg_index) {
+                msg.streaming = false;
+                msg.duration_ms = Some(elapsed);
+                msg.exit_code = Some(130);
+                if msg.content.is_empty() && msg.stderr.is_empty() {
+                    msg.stderr.push_str("[cancelled]");
+                }
+            }
+            self.set_toast("Cancelled");
             return true;
         }
         false
+    }
+
+    fn apply_catalog(&mut self, new_catalog: Vec<CatalogEntry>) {
+        self.catalog_refreshing = false;
+        self.catalog = new_catalog;
+
+        // Keep active selection aligned with fresh availability/labels.
+        if let Some(updated) = self
+            .catalog
+            .iter()
+            .find(|e| e.provider == self.active.provider && e.id == self.active.id && e.kind == self.active.kind)
+        {
+            self.active = updated.clone();
+        } else if !self.active.available
+            && let Some(first_ready) = self.catalog.iter().find(|e| e.available)
+        {
+            self.active = first_ready.clone();
+        }
+
+        let count = self.filtered_catalog_indices().len();
+        if self.picker_selected >= count {
+            self.picker_selected = count.saturating_sub(1);
+        }
     }
 }
 
-/// Put ready agents first (alphabetical within each group).
-fn sorted_agent_names(config: &RegistryConfig) -> Vec<String> {
-    let mut ready = Vec::new();
-    let mut missing = Vec::new();
-    for (name, spec) in &config.agents {
-        if spec.is_available() {
-            ready.push(name.clone());
-        } else {
-            missing.push(name.clone());
-        }
+/// Build a prompt that carries concrete conversation context across provider/model switches.
+fn build_contextual_prompt(
+    history: &[ChatMessage],
+    current_prompt: &str,
+    max_chars: usize,
+) -> String {
+    let turns: Vec<&ChatMessage> = history
+        .iter()
+        .filter(|m| {
+            matches!(m.role, MsgRole::User | MsgRole::Assistant)
+                && !m.streaming
+                && !m.content.trim().is_empty()
+        })
+        .collect();
+
+    if turns.is_empty() {
+        return current_prompt.to_string();
     }
-    ready.extend(missing);
-    ready
+
+    // Collect from newest backwards so recent context always survives truncation.
+    let mut blocks: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+
+    for msg in turns.iter().rev() {
+        let header = match msg.role {
+            MsgRole::User => "[User]".to_string(),
+            MsgRole::Assistant => format!("[Assistant ({} · {})]", msg.provider, msg.model_label),
+            MsgRole::System => continue,
+        };
+        let block = format!("{header}\n{}", msg.content.trim());
+        let block_len = block.len() + 2;
+        if used + block_len > max_chars && !blocks.is_empty() {
+            truncated = true;
+            break;
+        }
+        used += block_len;
+        blocks.push(block);
+    }
+
+    blocks.reverse();
+    let mut out = String::new();
+    out.push_str("<conversation_context>\n");
+    out.push_str("You are continuing an ongoing multi-agent conversation. Use this history for full context and answer ONLY the latest user message directly.\n\n");
+    if truncated {
+        out.push_str("[...earlier turns omitted for length...]\n\n");
+    }
+    out.push_str(&blocks.join("\n\n"));
+    out.push_str("\n</conversation_context>\n\n<latest_user_message>\n");
+    out.push_str(current_prompt);
+    out.push_str("\n</latest_user_message>");
+    out
+}
+
+fn spawn_catalog_refresh(config: RegistryConfig, tx: mpsc::UnboundedSender<AppEvent>) {
+    tokio::spawn(async move {
+        let fresh = refresh_catalog(&config).await;
+        let _ = tx.send(AppEvent::CatalogUpdated(fresh));
+    });
 }
 
 fn enter_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
@@ -396,92 +508,80 @@ async fn tui_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     mut app: AppState,
 ) -> Result<()> {
-    let (tx, mut rx) = mpsc::unbounded_channel::<StreamEvent>();
+    let (tx, mut rx) = mpsc::unbounded_channel::<AppEvent>();
     let mut events = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(80));
+
+    // Kick off non-blocking background discovery of agy models/agents, ollama models, etc.
+    spawn_catalog_refresh(app.config.clone(), tx.clone());
 
     loop {
         terminal.draw(|f| draw_ui(f, &mut app))?;
 
         tokio::select! {
             _ = tick.tick() => {
-                if !app.running.is_empty() {
+                if app.running.is_some() || app.catalog_refreshing {
                     app.tick_count = app.tick_count.wrapping_add(1);
                 }
             }
             Some(ev) = rx.recv() => {
-                handle_stream_event(&mut app, ev);
+                match ev {
+                    AppEvent::Stream(sev) => handle_stream_event(&mut app, sev),
+                    AppEvent::CatalogUpdated(items) => app.apply_catalog(items),
+                }
             }
             Some(Ok(ev)) = events.next() => {
                 match ev {
                     Event::Paste(text) => {
-                        if app.overlay == Overlay::Attach {
-                            let single = text.replace(['\r', '\n'], " ");
-                            app.attach_input.insert_str(app.attach_cursor, &single);
-                            app.attach_cursor += single.len();
-                        } else if app.overlay == Overlay::None {
-                            app.insert_str(&text);
+                        match app.overlay {
+                            Overlay::Attach => {
+                                let single = text.replace(['\r', '\n'], " ");
+                                app.attach_input.insert_str(app.attach_cursor, &single);
+                                app.attach_cursor += single.len();
+                            }
+                            Overlay::AgentPicker => {
+                                let single = text.replace(['\r', '\n'], " ");
+                                app.picker_query.push_str(&single);
+                                app.picker_selected = 0;
+                                app.picker_scroll = 0;
+                            }
+                            Overlay::None => app.insert_str(&text),
+                            Overlay::Help => {}
                         }
                     }
                     Event::Key(key) if key.kind == KeyEventKind::Press => {
                         if key.modifiers.contains(KeyModifiers::CONTROL)
                             && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('q'))
                         {
-                            // Abort running jobs cleanly on quit
-                            for (_, job) in std::mem::take(&mut app.running) {
-                                job.abort.abort();
-                            }
+                            app.cancel_running();
                             break;
                         }
                         if key.modifiers.contains(KeyModifiers::CONTROL)
                             && key.code == KeyCode::Char('o')
                             && app.overlay == Overlay::None
                         {
-                            if let Some(name) = app.selected_name().map(|s| s.to_string())
-                                && let Some(spec) = app.config.agents.get(&name).cloned()
-                            {
-                                if spec.is_available() {
-                                    let _ = leave_terminal(terminal);
-                                    let res = exec_interactive(&name, &spec, None, &[]);
-                                    *terminal = enter_terminal()?;
-                                    // Recreate event stream after terminal restore
-                                    events = EventStream::new();
-                                    match res {
-                                        Ok(code) => {
-                                            app.set_toast(format!("Returned from '{name}' (exit {code})"));
-                                        }
-                                        Err(err) => {
-                                            app.push_log(&name, LogKind::Stderr, format!("exec error: {err:#}"));
-                                        }
-                                    }
-                                    continue;
-                                } else {
-                                    app.set_toast(format!("'{name}' binary not found on PATH"));
-                                }
+                            if open_native_tty(terminal, &mut app)? {
+                                events = EventStream::new();
                             }
                             continue;
                         }
                         match app.overlay {
-                            Overlay::Attach => handle_attach_key(&mut app, key.code),
+                            Overlay::AgentPicker => handle_picker_key(&mut app, key.code, key.modifiers, &tx),
+                            Overlay::Attach => handle_attach_key(&mut app, key.code, &tx),
                             Overlay::Help => {
                                 if matches!(key.code, KeyCode::Esc | KeyCode::F(1) | KeyCode::Enter | KeyCode::Char('q')) {
                                     app.overlay = Overlay::None;
                                 }
                             }
-                            Overlay::None => handle_key(&mut app, key.code, key.modifiers, &tx),
+                            Overlay::None => {
+                                if handle_key(terminal, &mut app, key.code, key.modifiers, &tx)? {
+                                    events = EventStream::new();
+                                }
+                            }
                         }
                     }
                     Event::Mouse(mouse) if app.overlay == Overlay::None => {
                         match mouse.kind {
-                            MouseEventKind::Down(MouseButton::Left) => {
-                                let col = mouse.column;
-                                let row = mouse.row;
-                                if let Some((_, idx)) = app.pill_rects.iter().find(|(r, _)| {
-                                    col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
-                                }) {
-                                    app.select_index(*idx);
-                                }
-                            }
                             MouseEventKind::ScrollUp => {
                                 app.auto_scroll = false;
                                 app.scroll = app.scroll.saturating_sub(3);
@@ -504,24 +604,64 @@ async fn tui_loop(
     Ok(())
 }
 
+fn open_native_tty(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut AppState,
+) -> Result<bool> {
+    let provider = app.active.provider.clone();
+    let Some(spec) = app.config.agents.get(&provider).cloned() else {
+        app.set_toast(format!("Provider '{provider}' not found"));
+        return Ok(false);
+    };
+    if !spec.is_available() {
+        app.set_toast(format!("'{provider}' binary not found on PATH"));
+        return Ok(false);
+    }
+    let _ = leave_terminal(terminal);
+    let res = exec_interactive(&provider, &spec, None, &[]);
+    *terminal = enter_terminal()?;
+    match res {
+        Ok(code) => app.set_toast(format!("Returned from '{provider}' (exit {code})")),
+        Err(err) => app.set_toast(format!("exec error: {err:#}")),
+    }
+    Ok(true)
+}
+
 fn handle_stream_event(app: &mut AppState, ev: StreamEvent) {
+    let Some(msg_idx) = app.running.as_ref().map(|j| j.msg_index) else {
+        return;
+    };
     match ev {
-        StreamEvent::StdoutLine { agent, line } => {
-            app.push_log(&agent, LogKind::Stdout, line);
+        StreamEvent::StdoutLine { line, .. } => {
+            if let Some(msg) = app.messages.get_mut(msg_idx) {
+                if !msg.content.is_empty() {
+                    msg.content.push('\n');
+                }
+                msg.content.push_str(&line);
+            }
         }
-        StreamEvent::StderrLine { agent, line } => {
-            app.push_log(&agent, LogKind::Stderr, line);
+        StreamEvent::StderrLine { line, .. } => {
+            if let Some(msg) = app.messages.get_mut(msg_idx) {
+                if !msg.stderr.is_empty() {
+                    msg.stderr.push('\n');
+                }
+                msg.stderr.push_str(&line);
+            }
         }
         StreamEvent::Finished(res) => {
-            app.running.remove(&res.agent);
-            app.last_status
-                .insert(res.agent.clone(), (res.exit_code, res.duration_ms));
-            let tag = if res.timed_out {
-                format!("[timeout after {}]", fmt_duration(res.duration_ms))
-            } else {
-                format!("[exit {} · {}]", res.exit_code, fmt_duration(res.duration_ms))
-            };
-            app.push_log(&res.agent, LogKind::System, tag);
+            app.running = None;
+            if let Some(msg) = app.messages.get_mut(msg_idx) {
+                msg.streaming = false;
+                msg.duration_ms = Some(res.duration_ms);
+                msg.exit_code = Some(if res.timed_out { 124 } else { res.exit_code });
+                if res.timed_out {
+                    if !msg.stderr.is_empty() {
+                        msg.stderr.push('\n');
+                    }
+                    msg.stderr
+                        .push_str(&format!("[timeout after {}]", fmt_duration(res.duration_ms)));
+                }
+            }
         }
     }
 }
@@ -534,35 +674,80 @@ fn fmt_duration(ms: u128) -> String {
     }
 }
 
-fn spawn_prompt(
-    app: &mut AppState,
-    agent_name: String,
-    spec: AgentSpec,
-    prompt: String,
-    tx: mpsc::UnboundedSender<StreamEvent>,
-) {
-    // Cancel previous run on same agent if still running
-    if let Some(prev) = app.running.remove(&agent_name) {
-        prev.abort.abort();
-        app.push_log(&agent_name, LogKind::System, "[previous run cancelled]".into());
+fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<AppEvent>) {
+    let provider = app.active.provider.clone();
+    let Some(spec) = app.config.agents.get(&provider).cloned() else {
+        app.set_toast("No active agent configured. Use /agent");
+        return;
+    };
+    if !spec.is_available() {
+        app.set_toast(format!("`{}` not found on PATH. Use /agent to switch.", spec.command));
+        return;
     }
 
-    app.push_log(&agent_name, LogKind::Prompt, prompt.clone());
+    // Cancel any in-flight request before starting the next turn.
+    app.cancel_running();
+
+    let contextual_prompt = build_contextual_prompt(&app.messages, &prompt, MAX_CONTEXT_CHARS);
+    let model = app.active.model_arg().map(|s| s.to_string());
+    let agent_id = app.active.agent_arg().map(|s| s.to_string());
+    let model_label = if app.active.kind == EntryKind::Agent {
+        format!("@{}", app.active.label)
+    } else {
+        app.active.label.clone()
+    };
+
+    app.messages.push(ChatMessage {
+        role: MsgRole::User,
+        provider: provider.clone(),
+        model_label: model_label.clone(),
+        content: prompt,
+        stderr: String::new(),
+        duration_ms: None,
+        exit_code: None,
+        streaming: false,
+    });
+
+    let msg_index = app.messages.len();
+    app.messages.push(ChatMessage {
+        role: MsgRole::Assistant,
+        provider: provider.clone(),
+        model_label,
+        content: String::new(),
+        stderr: String::new(),
+        duration_ms: None,
+        exit_code: None,
+        streaming: true,
+    });
+    app.auto_scroll = true;
+
+    let (stx, mut srx) = mpsc::unbounded_channel::<StreamEvent>();
+    let app_tx = tx.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = srx.recv().await {
+            if app_tx.send(AppEvent::Stream(ev)).is_err() {
+                break;
+            }
+        }
+    });
+
     let timeout = Duration::from_secs(app.config.timeout_secs);
-    let agent_task = agent_name.clone();
+    let cmd_name = spec.command.clone();
     let handle = tokio::spawn(async move {
         let opts = RunOptions {
             timeout,
+            model,
+            agent_id,
             ..Default::default()
         };
-        if let Err(err) = run_agent(&agent_task, &spec, &prompt, &opts, Some(tx.clone())).await {
-            let _ = tx.send(StreamEvent::StderrLine {
-                agent: agent_task.clone(),
+        if let Err(err) = run_agent(&provider, &spec, &contextual_prompt, &opts, Some(stx.clone())).await {
+            let _ = stx.send(StreamEvent::StderrLine {
+                agent: provider.clone(),
                 line: format!("error: {err:#}"),
             });
-            let _ = tx.send(StreamEvent::Finished(RunResult {
-                agent: agent_task,
-                command: spec.command,
+            let _ = stx.send(StreamEvent::Finished(RunResult {
+                agent: provider,
+                command: cmd_name,
                 exit_code: 1,
                 stdout: String::new(),
                 stderr: String::new(),
@@ -571,138 +756,146 @@ fn spawn_prompt(
             }));
         }
     });
-    app.running.insert(
-        agent_name,
-        RunningJob {
-            started_at: Instant::now(),
-            abort: handle.abort_handle(),
-        },
-    );
+
+    app.running = Some(RunningJob {
+        msg_index,
+        started_at: Instant::now(),
+        abort: handle.abort_handle(),
+    });
 }
 
-fn send_to_all_ready(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<StreamEvent>) {
-    let targets: Vec<(String, AgentSpec)> = app
-        .ready_agent_names()
-        .into_iter()
-        .map(|n| (n.clone(), app.config.agents[&n].clone()))
-        .collect();
-    let count = targets.len();
-    if count == 0 {
-        app.set_toast("No ready agents found on PATH");
-        return;
-    }
-    for (name, spec) in targets {
-        spawn_prompt(app, name, spec, prompt.clone(), tx.clone());
-    }
-    if count > 1 {
-        app.split_view = true;
-    }
-    app.auto_scroll = true;
-    app.set_toast(format!("Broadcasted to {count} ready agents"));
-}
-
-fn submit_prompt(app: &mut AppState, tx: &mpsc::UnboundedSender<StreamEvent>) {
+/// Returns `Ok(true)` if the terminal event stream must be recreated (after `/tty`).
+fn handle_submit(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut AppState,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+) -> Result<bool> {
     let raw = std::mem::take(&mut app.input);
     app.cursor = 0;
     app.history_idx = None;
 
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return;
-    }
-    if app.history.last().map(|s| s.as_str()) != Some(raw.as_str()) {
-        app.history.push(raw.clone());
+        return Ok(false);
     }
 
-    // Inline @agent or @all routing
-    if let Some(rest) = trimmed.strip_prefix('@')
-        && let Some((target, body)) = rest.split_once(char::is_whitespace)
-    {
-        let body = body.trim().to_string();
-        if !body.is_empty() {
-            if target == "all" {
-                send_to_all_ready(app, body, tx);
-                return;
-            }
-            if let Some(idx) = app.agent_names.iter().position(|n| n == target) {
-                app.select_index(idx);
-                app.split_view = false;
-                let spec = app.config.agents[target].clone();
-                if spec.is_available() {
-                    spawn_prompt(app, target.to_string(), spec, body, tx.clone());
-                    app.auto_scroll = true;
-                } else {
-                    app.push_log(
-                        target,
-                        LogKind::Stderr,
-                        format!("command `{}` not found on PATH", spec.command),
-                    );
+    // Handle slash commands (and `\agent` alias if user literally types backslash)
+    let normalized = if let Some(rest) = trimmed.strip_prefix('\\') {
+        format!("/{rest}")
+    } else {
+        trimmed.to_string()
+    };
+
+    if normalized.starts_with('/') {
+        let mut parts = normalized.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("").to_lowercase();
+        let arg = parts.next().unwrap_or("").trim();
+
+        match cmd.as_str() {
+            "/agent" | "/agents" | "/model" | "/models" => {
+                if !arg.is_empty() {
+                    let prev_q = std::mem::replace(&mut app.picker_query, arg.to_string());
+                    let matches = app.filtered_catalog_indices();
+                    app.picker_query = prev_q;
+                    if matches.len() == 1 {
+                        let entry = app.catalog[matches[0]].clone();
+                        app.switch_to(entry);
+                        return Ok(false);
+                    }
                 }
-                return;
+                app.open_agent_picker(arg);
+                return Ok(false);
+            }
+            "/new" | "/reset" => {
+                app.cancel_running();
+                app.messages.clear();
+                app.scroll = 0;
+                app.max_scroll = 0;
+                app.auto_scroll = true;
+                app.set_toast("Started new conversation (context cleared)");
+                return Ok(false);
+            }
+            "/clear" => {
+                app.messages.clear();
+                app.scroll = 0;
+                app.max_scroll = 0;
+                app.auto_scroll = true;
+                app.set_toast("Cleared view");
+                return Ok(false);
+            }
+            "/attach" => {
+                app.attach_input.clear();
+                app.attach_cursor = 0;
+                app.overlay = Overlay::Attach;
+                return Ok(false);
+            }
+            "/tty" | "/exec" => {
+                return open_native_tty(terminal, app);
+            }
+            "/reload" => {
+                if let Ok(reloaded) = RegistryConfig::load() {
+                    app.config = reloaded;
+                    app.catalog_refreshing = true;
+                    app.set_toast("Reloading config & provider models...");
+                    spawn_catalog_refresh(app.config.clone(), tx.clone());
+                }
+                return Ok(false);
+            }
+            "/help" => {
+                app.overlay = Overlay::Help;
+                return Ok(false);
+            }
+            _ => {
+                // Unknown slash command falls through as toast so it doesn't silently waste an LLM call
+                app.set_toast(format!("Unknown command: {cmd} (try /agent or /help)"));
+                return Ok(false);
             }
         }
     }
 
-    if let Some(name) = app.selected_name().map(|s| s.to_string())
-        && let Some(spec) = app.config.agents.get(&name).cloned()
-    {
-        if !spec.is_available() {
-            app.push_log(
-                &name,
-                LogKind::Stderr,
-                format!("command `{}` not found on PATH", spec.command),
-            );
-        } else {
-            spawn_prompt(app, name, spec, trimmed.to_string(), tx.clone());
-            app.auto_scroll = true;
-        }
+    let prompt = trimmed.to_string();
+    if app.history.last().map(|s| s.as_str()) != Some(raw.as_str()) {
+        app.history.push(raw);
     }
+    send_message(app, prompt, tx);
+    Ok(false)
 }
 
 fn handle_key(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut AppState,
     code: KeyCode,
     modifiers: KeyModifiers,
-    tx: &mpsc::UnboundedSender<StreamEvent>,
-) {
-    // Quick number jump with Alt+1..9
-    if modifiers.contains(KeyModifiers::ALT)
-        && let KeyCode::Char(c) = code
-        && let Some(digit) = c.to_digit(10)
-        && digit >= 1
-    {
-        app.select_index((digit - 1) as usize);
-        return;
-    }
-
+    tx: &mpsc::UnboundedSender<AppEvent>,
+) -> Result<bool> {
     // Shift+Enter or Alt+Enter inserts newline
     if code == KeyCode::Enter
         && (modifiers.contains(KeyModifiers::SHIFT) || modifiers.contains(KeyModifiers::ALT))
     {
         app.insert_char('\n');
-        return;
+        return Ok(false);
     }
 
     match code {
         KeyCode::F(1) => app.overlay = Overlay::Help,
-        KeyCode::F(2) => {
-            app.split_view = !app.split_view;
-            app.auto_scroll = true;
+        KeyCode::F(2) => app.open_agent_picker(""),
+        KeyCode::Char('p') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.open_agent_picker("");
         }
         KeyCode::Esc => {
-            if !app.cancel_selected() && app.split_view {
-                app.split_view = false;
-            }
+            app.cancel_running();
         }
         KeyCode::Tab => {
-            if !app.complete_mention() {
-                app.next_agent();
+            let matches = app.slash_matches();
+            if let Some(first) = matches.first() {
+                app.input = first.cmd.to_string();
+                app.cursor = app.input.len();
             }
         }
-        KeyCode::BackTab => app.prev_agent(),
-        KeyCode::Up if app.input.is_empty() => app.prev_agent(),
-        KeyCode::Down if app.input.is_empty() => app.next_agent(),
-        KeyCode::Up if !app.history.is_empty() => {
+        KeyCode::Enter => {
+            return handle_submit(terminal, app, tx);
+        }
+        KeyCode::Up if !app.history.is_empty() && !app.input.contains('\n') => {
             let next_idx = match app.history_idx {
                 None => app.history.len() - 1,
                 Some(i) => i.saturating_sub(1),
@@ -723,52 +916,25 @@ fn handle_key(
                 app.cursor = app.input.len();
             }
         }
-
-        // Actions
-        KeyCode::Enter => submit_prompt(app, tx),
-        KeyCode::Char('b') if modifiers.contains(KeyModifiers::CONTROL) => {
-            let prompt = std::mem::take(&mut app.input);
-            app.cursor = 0;
-            app.history_idx = None;
-            let trimmed = prompt.trim();
-            if !trimmed.is_empty() {
-                if app.history.last().map(|s| s.as_str()) != Some(prompt.as_str()) {
-                    app.history.push(prompt.clone());
-                }
-                send_to_all_ready(app, trimmed.to_string(), tx);
-            }
-        }
-        KeyCode::Char('v') if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.split_view = !app.split_view;
-            app.auto_scroll = true;
-            app.set_toast(if app.split_view {
-                "Split compare view ON"
-            } else {
-                "Single focus view ON"
-            });
-        }
         KeyCode::Char('n') if modifiers.contains(KeyModifiers::CONTROL) => {
-            app.attach_input.clear();
-            app.attach_cursor = 0;
-            app.overlay = Overlay::Attach;
+            app.cancel_running();
+            app.messages.clear();
+            app.scroll = 0;
+            app.max_scroll = 0;
+            app.auto_scroll = true;
+            app.set_toast("Started new conversation");
         }
         KeyCode::Char('l') if modifiers.contains(KeyModifiers::CONTROL) => {
-            if let Some(name) = app.selected_name().map(|s| s.to_string()) {
-                app.logs.insert(name, Vec::new());
-                app.scroll = 0;
-                app.max_scroll = 0;
-                app.auto_scroll = true;
-            }
+            app.messages.clear();
+            app.scroll = 0;
+            app.max_scroll = 0;
+            app.auto_scroll = true;
         }
         KeyCode::Char('r') if modifiers.contains(KeyModifiers::CONTROL) => {
-            if let Ok(reloaded) = RegistryConfig::load() {
-                app.config = reloaded;
-                app.refresh_names(None);
-                app.set_toast("Reloaded agents.toml");
-            }
+            app.catalog_refreshing = true;
+            app.set_toast("Refreshing provider models...");
+            spawn_catalog_refresh(app.config.clone(), tx.clone());
         }
-
-        // Output scrolling
         KeyCode::PageUp => {
             app.auto_scroll = false;
             app.scroll = app.scroll.saturating_sub(10);
@@ -780,8 +946,6 @@ fn handle_key(
                 app.auto_scroll = true;
             }
         }
-
-        // Editing keys
         KeyCode::Left => app.move_left(),
         KeyCode::Right => app.move_right(),
         KeyCode::Home => app.cursor = 0,
@@ -800,13 +964,83 @@ fn handle_key(
         KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => app.insert_char(c),
         _ => {}
     }
+    Ok(false)
 }
 
-fn handle_attach_key(app: &mut AppState, code: KeyCode) {
+fn handle_picker_key(
+    app: &mut AppState,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+) {
+    let filtered = app.filtered_catalog_indices();
     match code {
-        KeyCode::Esc => {
-            app.overlay = Overlay::None;
+        KeyCode::Esc => app.overlay = Overlay::None,
+        KeyCode::Up | KeyCode::BackTab => {
+            if !filtered.is_empty() {
+                app.picker_selected = if app.picker_selected == 0 {
+                    filtered.len() - 1
+                } else {
+                    app.picker_selected - 1
+                };
+            }
         }
+        KeyCode::Down | KeyCode::Tab => {
+            if !filtered.is_empty() {
+                app.picker_selected = (app.picker_selected + 1) % filtered.len();
+            }
+        }
+        KeyCode::Char('p') if modifiers.contains(KeyModifiers::CONTROL) => {
+            if !filtered.is_empty() {
+                app.picker_selected = if app.picker_selected == 0 {
+                    filtered.len() - 1
+                } else {
+                    app.picker_selected - 1
+                };
+            }
+        }
+        KeyCode::Char('n') if modifiers.contains(KeyModifiers::CONTROL) => {
+            if !filtered.is_empty() {
+                app.picker_selected = (app.picker_selected + 1) % filtered.len();
+            }
+        }
+        KeyCode::Char('r') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.catalog_refreshing = true;
+            spawn_catalog_refresh(app.config.clone(), tx.clone());
+        }
+        KeyCode::Enter => {
+            if let Some(&cat_idx) = filtered.get(app.picker_selected) {
+                let entry = app.catalog[cat_idx].clone();
+                app.overlay = Overlay::None;
+                app.switch_to(entry);
+            }
+        }
+        KeyCode::Backspace => {
+            app.picker_query.pop();
+            app.picker_selected = 0;
+            app.picker_scroll = 0;
+        }
+        KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+            app.picker_query.clear();
+            app.picker_selected = 0;
+            app.picker_scroll = 0;
+        }
+        KeyCode::Char(c) if !modifiers.contains(KeyModifiers::CONTROL) => {
+            app.picker_query.push(c);
+            app.picker_selected = 0;
+            app.picker_scroll = 0;
+        }
+        _ => {}
+    }
+}
+
+fn handle_attach_key(
+    app: &mut AppState,
+    code: KeyCode,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+) {
+    match code {
+        KeyCode::Esc => app.overlay = Overlay::None,
         KeyCode::Enter => {
             let raw = std::mem::take(&mut app.attach_input);
             app.attach_cursor = 0;
@@ -823,6 +1057,10 @@ fn handle_attach_key(app: &mut AppState, code: KeyCode) {
                         interactive_args: vec![],
                         prompt_mode: PromptMode::Argv,
                         prompt_flag: None,
+                        model_flag: None,
+                        agent_flag: None,
+                        default_model: None,
+                        models: vec![],
                         workdir: None,
                         env: BTreeMap::new(),
                         description: Some("Custom attached agent".into()),
@@ -831,7 +1069,12 @@ fn handle_attach_key(app: &mut AppState, code: KeyCode) {
                     let avail = spec.is_available();
                     app.config.attach(name.clone(), spec);
                     let _ = app.config.save();
-                    app.refresh_names(Some(&name));
+                    app.catalog = load_instant_catalog(&app.config);
+                    if let Some(entry) = app.catalog.iter().find(|e| e.provider == name).cloned() {
+                        app.switch_to(entry);
+                    }
+                    app.catalog_refreshing = true;
+                    spawn_catalog_refresh(app.config.clone(), tx.clone());
                     app.set_toast(format!(
                         "Attached '{}' ({})",
                         name,
@@ -925,19 +1168,76 @@ fn render_inline(text: &str, base: Style) -> Vec<Span<'static>> {
     spans
 }
 
-/// Format an agent's log entries into styled ratatui Lines with lightweight markdown.
-fn build_log_lines(entries: &[LogEntry]) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
+fn render_markdown_body(body: &str) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
     let mut in_code = false;
 
-    for (idx, e) in entries.iter().enumerate() {
-        match e.kind {
-            LogKind::Prompt => {
-                in_code = false;
-                if idx > 0 {
-                    lines.push(Line::default());
-                }
-                for (li, part) in e.text.split('\n').enumerate() {
+    for raw in body.split('\n') {
+        if let Some(fence) = raw.trim_start().strip_prefix("```") {
+            in_code = !in_code;
+            let label = if in_code && !fence.trim().is_empty() {
+                format!("╭─ {} ", fence.trim())
+            } else if in_code {
+                "╭───".to_string()
+            } else {
+                "╰───".to_string()
+            };
+            lines.push(Line::from(Span::styled(label, Style::default().fg(MUTED))));
+            continue;
+        }
+        if in_code {
+            lines.push(Line::from(vec![
+                Span::styled("│ ", Style::default().fg(MUTED)),
+                Span::styled(raw.to_string(), Style::default().fg(TEAL)),
+            ]));
+            continue;
+        }
+
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with("### ") || trimmed.starts_with("## ") || trimmed.starts_with("# ") {
+            let heading = trimmed.trim_start_matches('#').trim_start();
+            lines.push(Line::from(Span::styled(
+                heading.to_string(),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            )));
+        } else if let Some(quote) = trimmed.strip_prefix("> ") {
+            let mut spans = vec![Span::styled("│ ", Style::default().fg(MUTED))];
+            spans.extend(render_inline(
+                quote,
+                Style::default()
+                    .fg(TEXT_DIM)
+                    .add_modifier(Modifier::ITALIC),
+            ));
+            lines.push(Line::from(spans));
+        } else if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+        {
+            let indent = raw.len() - trimmed.len();
+            let mut spans = vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled("• ", Style::default().fg(ACCENT)),
+            ];
+            spans.extend(render_inline(item, Style::default().fg(TEXT)));
+            lines.push(Line::from(spans));
+        } else {
+            lines.push(Line::from(render_inline(raw, Style::default().fg(TEXT))));
+        }
+    }
+    lines
+}
+
+fn build_message_lines(app: &AppState) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let spinner_frame = SPINNER[app.tick_count % SPINNER.len()];
+
+    for (idx, msg) in app.messages.iter().enumerate() {
+        if idx > 0 {
+            lines.push(Line::default());
+        }
+        match msg.role {
+            MsgRole::User => {
+                for (li, part) in msg.content.split('\n').enumerate() {
                     let prefix = if li == 0 { "▌ You  " } else { "▌      " };
                     lines.push(Line::from(vec![
                         Span::styled(
@@ -952,86 +1252,74 @@ fn build_log_lines(entries: &[LogEntry]) -> Vec<Line<'static>> {
                         ),
                     ]));
                 }
-                lines.push(Line::default());
             }
-            LogKind::Stdout => {
-                let raw = e.text.as_str();
-                if let Some(fence) = raw.trim_start().strip_prefix("```") {
-                    in_code = !in_code;
-                    let label = if in_code && !fence.trim().is_empty() {
-                        format!("╭─ {} ", fence.trim())
-                    } else if in_code {
-                        "╭───".to_string()
-                    } else {
-                        "╰───".to_string()
-                    };
-                    lines.push(Line::from(Span::styled(
-                        label,
-                        Style::default().fg(MUTED),
-                    )));
-                    continue;
+            MsgRole::Assistant => {
+                let mut hdr = vec![
+                    Span::styled(
+                        if msg.streaming {
+                            format!("{spinner_frame} ")
+                        } else {
+                            "◆ ".to_string()
+                        },
+                        Style::default().fg(if msg.streaming { AMBER } else { ACCENT }),
+                    ),
+                    Span::styled(
+                        format!("{} · {}", msg.provider, msg.model_label),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if msg.streaming {
+                    if let Some(job) = &app.running
+                        && job.msg_index == idx
+                    {
+                        hdr.push(Span::styled(
+                            format!("  {}", fmt_duration(job.started_at.elapsed().as_millis())),
+                            Style::default().fg(AMBER),
+                        ));
+                    }
+                } else if let Some(ms) = msg.duration_ms {
+                    let ok = msg.exit_code.unwrap_or(0) == 0;
+                    hdr.push(Span::styled(
+                        if ok {
+                            format!("  {}", fmt_duration(ms))
+                        } else {
+                            format!("  exit {} · {}", msg.exit_code.unwrap_or(1), fmt_duration(ms))
+                        },
+                        Style::default().fg(if ok { GREEN } else { RED }),
+                    ));
                 }
-                if in_code {
-                    lines.push(Line::from(vec![
-                        Span::styled("│ ", Style::default().fg(MUTED)),
-                        Span::styled(raw.to_string(), Style::default().fg(TEAL)),
-                    ]));
-                    continue;
+                lines.push(Line::from(hdr));
+
+                if !msg.content.is_empty() {
+                    lines.extend(render_markdown_body(&msg.content));
+                } else if msg.streaming {
+                    lines.push(Line::from(Span::styled(
+                        "  thinking...",
+                        Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
+                    )));
                 }
 
-                let trimmed = raw.trim_start();
-                if trimmed.starts_with("### ")
-                    || trimmed.starts_with("## ")
-                    || trimmed.starts_with("# ")
-                {
-                    let heading = trimmed.trim_start_matches('#').trim_start();
-                    lines.push(Line::from(Span::styled(
-                        heading.to_string(),
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                    )));
-                } else if let Some(quote) = trimmed.strip_prefix("> ") {
-                    let mut spans = vec![Span::styled("│ ", Style::default().fg(MUTED))];
-                    spans.extend(render_inline(
-                        quote,
-                        Style::default()
-                            .fg(TEXT_DIM)
-                            .add_modifier(Modifier::ITALIC),
-                    ));
-                    lines.push(Line::from(spans));
-                } else if let Some(item) = trimmed
-                    .strip_prefix("- ")
-                    .or_else(|| trimmed.strip_prefix("* "))
-                {
-                    let indent = raw.len() - trimmed.len();
-                    let mut spans = vec![
-                        Span::raw(" ".repeat(indent)),
-                        Span::styled("• ", Style::default().fg(ACCENT)),
-                    ];
-                    spans.extend(render_inline(item, Style::default().fg(TEXT)));
-                    lines.push(Line::from(spans));
-                } else {
-                    lines.push(Line::from(render_inline(raw, Style::default().fg(TEXT))));
+                if !msg.stderr.is_empty() {
+                    for line in msg.stderr.split('\n') {
+                        lines.push(Line::from(Span::styled(
+                            format!("! {line}"),
+                            Style::default().fg(RED),
+                        )));
+                    }
                 }
             }
-            LogKind::Stderr => {
+            MsgRole::System => {
                 lines.push(Line::from(Span::styled(
-                    format!("! {}", e.text),
-                    Style::default().fg(RED),
-                )));
-            }
-            LogKind::System => {
-                in_code = false;
-                lines.push(Line::from(Span::styled(
-                    e.text.clone(),
+                    format!("  ── {} ──", msg.content),
                     Style::default().fg(MUTED).add_modifier(Modifier::ITALIC),
                 )));
             }
         }
     }
+
     lines
 }
 
-/// Approximate wrapped visual line count matching ratatui's `Wrap { trim: false }`.
 fn count_wrapped_lines(lines: &[Line<'_>], width: usize) -> usize {
     if width == 0 {
         return lines.len();
@@ -1048,7 +1336,6 @@ fn count_wrapped_lines(lines: &[Line<'_>], width: usize) -> usize {
     total
 }
 
-/// Wrap prompt text by character count and return `(wrapped_lines, cursor_row, cursor_col)`.
 fn wrap_input(input: &str, cursor_byte: usize, width: usize) -> (Vec<String>, usize, usize) {
     let w = width.max(1);
     let mut lines: Vec<String> = Vec::new();
@@ -1088,8 +1375,12 @@ fn wrap_input(input: &str, cursor_byte: usize, width: usize) -> (Vec<String>, us
 
 fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
     let area = f.area();
-    let mention_matches = app.mention_matches();
-    let has_mentions = !mention_matches.is_empty() && app.overlay == Overlay::None;
+    let slash_matches = if app.overlay == Overlay::None {
+        app.slash_matches()
+    } else {
+        Vec::new()
+    };
+    let slash_height = slash_matches.len().min(6) as u16;
 
     let inner_prompt_w = area.width.saturating_sub(2) as usize;
     let (wrapped_input, cursor_row, cursor_col) =
@@ -1097,182 +1388,148 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
     let prompt_lines_height = wrapped_input.len().clamp(1, 5) as u16;
 
     let mut constraints = vec![
-        Constraint::Length(3), // Top agent pills
-        Constraint::Min(6),    // Output area (single or split)
+        Constraint::Length(1), // Minimal Antigravity-style header
+        Constraint::Length(1), // Hairline divider
+        Constraint::Min(6),    // Full-width unified conversation
     ];
-    if has_mentions {
-        constraints.push(Constraint::Length(1)); // @mention autocomplete strip
+    if slash_height > 0 {
+        constraints.push(Constraint::Length(slash_height + 2)); // Slash command popup
     }
-    constraints.push(Constraint::Length(prompt_lines_height + 2)); // Dynamic prompt box
-    constraints.push(Constraint::Length(1)); // Clean footer
+    constraints.push(Constraint::Length(prompt_lines_height + 2)); // Always-ready prompt box
+    constraints.push(Constraint::Length(1)); // Minimal footer
 
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints(constraints)
         .split(area);
 
-    let top_rect = root[0];
-    let output_rect = root[1];
-    let (mention_rect, prompt_rect, footer_rect) = if has_mentions {
-        (Some(root[2]), root[3], root[4])
+    let header_rect = root[0];
+    let div_rect = root[1];
+    let chat_rect = root[2];
+    let (slash_rect, prompt_rect, footer_rect) = if slash_height > 0 {
+        (Some(root[3]), root[4], root[5])
     } else {
-        (None, root[2], root[3])
+        (None, root[3], root[4])
     };
-    app.output_area = output_rect;
 
-    draw_top_bar(f, app, top_rect);
+    draw_header(f, app, header_rect, div_rect);
+    draw_chat(f, app, chat_rect);
 
-    if app.split_view {
-        draw_split_output(f, app, output_rect);
-    } else {
-        draw_single_output(f, app, output_rect);
-    }
-
-    if let Some(m_rect) = mention_rect {
-        let mut spans = vec![Span::styled(" route: ", Style::default().fg(MUTED))];
-        for (i, m) in mention_matches.iter().enumerate() {
-            let style = if i == 0 {
-                Style::default()
-                    .fg(BG_ACTIVE)
-                    .bg(ACCENT)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(TEXT_DIM)
-            };
-            spans.push(Span::styled(format!(" @{m} "), style));
-            spans.push(Span::raw(" "));
-        }
-        spans.push(Span::styled(" (Tab to complete)", Style::default().fg(MUTED)));
-        f.render_widget(Paragraph::new(Line::from(spans)), m_rect);
+    if let Some(s_rect) = slash_rect {
+        draw_slash_popup(f, &slash_matches, s_rect);
     }
 
     draw_prompt_box(f, app, prompt_rect, &wrapped_input, cursor_row, cursor_col);
     draw_footer(f, app, footer_rect);
 
     match app.overlay {
+        Overlay::AgentPicker => draw_agent_picker(f, app, area),
         Overlay::Attach => draw_attach_modal(f, app, area),
         Overlay::Help => draw_help_modal(f, area),
         Overlay::None => {}
     }
 }
 
-fn draw_top_bar(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
-    app.pill_rects.clear();
-    let mut pill_spans: Vec<Span> = Vec::new();
-    let mut cursor_x = area.x + 1;
-    let pill_y = area.y + 1;
-    let ready_count = app.ready_agent_names().len();
-    let total = app.agent_names.len();
+fn draw_header(f: &mut ratatui::Frame, app: &AppState, header: Rect, divider: Rect) {
+    let left_label = " ◆ agentctl";
+    let turns = app.context_turns();
+    let active_dot = if app.running.is_some() {
+        SPINNER[app.tick_count % SPINNER.len()]
+    } else if app.active.available {
+        "●"
+    } else {
+        "○"
+    };
+    let dot_color = if app.running.is_some() {
+        AMBER
+    } else if app.active.available {
+        GREEN
+    } else {
+        MUTED
+    };
 
-    for (idx, name) in app.agent_names.iter().enumerate() {
-        let spec = &app.config.agents[name];
-        let avail = spec.is_available();
-        let is_sel = idx == app.selected;
+    let sync_tag = if app.catalog_refreshing {
+        format!("  {} syncing models", SPINNER[app.tick_count % SPINNER.len()])
+    } else {
+        String::new()
+    };
 
-        let label = if let Some(job) = app.running.get(name) {
-            let frame = SPINNER[app.tick_count % SPINNER.len()];
-            let secs = fmt_duration(job.started_at.elapsed().as_millis());
-            format!(" {} {} {} {} ", idx + 1, frame, name, secs)
+    let right_text = format!(
+        "{} {}{sync_tag}  ",
+        app.active.display_title(),
+        if turns > 0 {
+            format!("· ctx {turns}")
         } else {
-            let dot = if avail { "●" } else { "○" };
-            format!(" {} {} {} ", idx + 1, dot, name)
-        };
-
-        let width = label.chars().count() as u16;
-        if cursor_x + width >= area.x + area.width.saturating_sub(1) {
-            break;
+            format!("· {} ready", app.available_provider_count())
         }
-        app.pill_rects.push((
-            Rect {
-                x: cursor_x,
-                y: pill_y,
-                width,
-                height: 1,
-            },
-            idx,
-        ));
-        cursor_x = cursor_x.saturating_add(width + 1);
+    );
 
-        let style = if is_sel {
-            Style::default()
-                .fg(BG_ACTIVE)
-                .bg(if app.running.contains_key(name) {
-                    AMBER
-                } else if avail {
-                    ACCENT
-                } else {
-                    MUTED
-                })
-                .add_modifier(Modifier::BOLD)
-        } else if app.running.contains_key(name) {
-            Style::default().fg(AMBER).add_modifier(Modifier::BOLD)
-        } else if avail {
-            Style::default().fg(TEXT)
-        } else {
-            Style::default().fg(MUTED)
-        };
+    let pad = header
+        .width
+        .saturating_sub((left_label.chars().count() + 2 + right_text.chars().count()) as u16);
 
-        pill_spans.push(Span::styled(label, style));
-        pill_spans.push(Span::raw(" "));
-    }
+    let line = Line::from(vec![
+        Span::styled(
+            left_label,
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" ".repeat(pad as usize)),
+        Span::styled(format!("{active_dot} "), Style::default().fg(dot_color)),
+        Span::styled(right_text, Style::default().fg(TEXT_DIM)),
+    ]);
+    f.render_widget(Paragraph::new(line), header);
 
-    let view_tag = if app.split_view { " [split]" } else { "" };
-    let title = format!(" agentctl · {ready_count}/{total} ready{view_tag} ");
-    let top_bar = Paragraph::new(Line::from(pill_spans)).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(MUTED))
-            .title(Span::styled(
-                title,
+    let rule = "─".repeat(divider.width as usize);
+    f.render_widget(
+        Paragraph::new(Span::styled(rule, Style::default().fg(BG_SURFACE))),
+        divider,
+    );
+}
+
+fn draw_chat(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
+    if app.messages.is_empty() {
+        let ready = app.available_provider_count();
+        let welcome = vec![
+            Line::default(),
+            Line::from(Span::styled(
+                "  ◆ agentctl",
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )),
-    );
-    f.render_widget(top_bar, area);
-}
-
-fn agent_title_line(app: &AppState, name: &str) -> Line<'static> {
-    let mut spans = vec![Span::styled(
-        format!(" {name} "),
-        Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-    )];
-
-    if let Some(job) = app.running.get(name) {
-        let frame = SPINNER[app.tick_count % SPINNER.len()];
-        let elapsed = fmt_duration(job.started_at.elapsed().as_millis());
-        spans.push(Span::styled(
-            format!("{frame} {elapsed} "),
-            Style::default().fg(AMBER),
-        ));
-    } else if let Some((code, ms)) = app.last_status.get(name) {
-        let color = if *code == 0 { GREEN } else { RED };
-        spans.push(Span::styled(
-            format!("exit {code} · {} ", fmt_duration(*ms)),
-            Style::default().fg(color),
-        ));
-    } else if let Some(spec) = app.config.agents.get(name) {
-        if spec.is_available() {
-            spans.push(Span::styled("ready ", Style::default().fg(GREEN)));
-        } else {
-            spans.push(Span::styled("missing ", Style::default().fg(MUTED)));
-        }
+            Line::from(Span::styled(
+                format!(
+                    "  Unified multi-agent conversation · {ready} provider(s) ready · {} model(s) discovered",
+                    app.catalog.len()
+                ),
+                Style::default().fg(TEXT_DIM),
+            )),
+            Line::default(),
+            Line::from(vec![
+                Span::styled("  Active: ", Style::default().fg(MUTED)),
+                Span::styled(
+                    app.active.display_title(),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ),
+            ]),
+            Line::default(),
+            Line::from(vec![
+                Span::styled("  Type ", Style::default().fg(MUTED)),
+                Span::styled("/agent", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    " to switch across all logged-in providers & models while keeping full context.",
+                    Style::default().fg(MUTED),
+                ),
+            ]),
+        ];
+        f.render_widget(Paragraph::new(welcome).wrap(Wrap { trim: false }), area);
+        app.max_scroll = 0;
+        app.scroll = 0;
+        return;
     }
 
-    Line::from(spans)
-}
-
-fn draw_single_output(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
-    let active_name = app.selected_name().unwrap_or("none").to_string();
-    let entries = app
-        .logs
-        .get(&active_name)
-        .map(|v| v.as_slice())
-        .unwrap_or(&[]);
-    let log_lines = build_log_lines(entries);
-
+    let lines = build_message_lines(app);
     let inner_width = area.width.saturating_sub(2) as usize;
-    let inner_height = area.height.saturating_sub(2) as usize;
-    let total_visual = count_wrapped_lines(&log_lines, inner_width);
+    let inner_height = area.height as usize;
+    let total_visual = count_wrapped_lines(&lines, inner_width);
     let max_scroll = total_visual.saturating_sub(inner_height);
     app.max_scroll = max_scroll;
     let effective_scroll = if app.auto_scroll {
@@ -1283,23 +1540,17 @@ fn draw_single_output(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
         app.scroll
     };
 
-    let border_color = if app.running.contains_key(&active_name) {
-        AMBER
-    } else {
-        MUTED
+    let chat_area = Rect {
+        x: area.x + 1,
+        y: area.y,
+        width: area.width.saturating_sub(2),
+        height: area.height,
     };
 
-    let output = Paragraph::new(log_lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(border_color))
-                .title(agent_title_line(app, &active_name)),
-        )
+    let widget = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((effective_scroll.min(u16::MAX as usize) as u16, 0));
-    f.render_widget(output, area);
+    f.render_widget(widget, chat_area);
 
     if max_scroll > 0 {
         let mut sb_state = ScrollbarState::new(max_scroll).position(effective_scroll);
@@ -1310,66 +1561,38 @@ fn draw_single_output(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
             .thumb_symbol("█")
             .track_style(Style::default().fg(BG_SURFACE))
             .thumb_style(Style::default().fg(MUTED));
-        f.render_stateful_widget(
-            scrollbar,
-            area.inner(ratatui::layout::Margin {
-                vertical: 1,
-                horizontal: 0,
-            }),
-            &mut sb_state,
-        );
+        f.render_stateful_widget(scrollbar, area, &mut sb_state);
     }
 }
 
-fn draw_split_output(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
-    let mut panes = app.ready_agent_names();
-    if panes.is_empty() {
-        draw_single_output(f, app, area);
-        return;
-    }
-    if panes.len() > 4 {
-        panes.truncate(4);
-    }
-
-    let constraints: Vec<Constraint> = panes
+fn draw_slash_popup(f: &mut ratatui::Frame, matches: &[&SlashCmd], area: Rect) {
+    let rows: Vec<Line> = matches
         .iter()
-        .map(|_| Constraint::Ratio(1, panes.len() as u32))
+        .take(6)
+        .enumerate()
+        .map(|(i, s)| {
+            let bg = if i == 0 { BG_SELECT } else { Color::Reset };
+            Line::from(vec![
+                Span::styled(
+                    format!(" {:<10}", s.cmd),
+                    Style::default()
+                        .fg(ACCENT)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" {}", s.desc), Style::default().fg(TEXT_DIM).bg(bg)),
+            ])
+        })
         .collect();
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(constraints)
-        .split(area);
 
-    let active_name = app.selected_name().unwrap_or("");
-    for (pane_rect, name) in cols.iter().zip(panes.iter()) {
-        let entries = app.logs.get(name).map(|v| v.as_slice()).unwrap_or(&[]);
-        let log_lines = build_log_lines(entries);
-        let inner_w = pane_rect.width.saturating_sub(2) as usize;
-        let inner_h = pane_rect.height.saturating_sub(2) as usize;
-        let total = count_wrapped_lines(&log_lines, inner_w);
-        let scroll = total.saturating_sub(inner_h);
-
-        let is_selected = name == active_name;
-        let border_color = if app.running.contains_key(name) {
-            AMBER
-        } else if is_selected {
-            ACCENT
-        } else {
-            MUTED
-        };
-
-        let widget = Paragraph::new(log_lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(border_color))
-                    .title(agent_title_line(app, name)),
-            )
-            .wrap(Wrap { trim: false })
-            .scroll((scroll.min(u16::MAX as usize) as u16, 0));
-        f.render_widget(widget, *pane_rect);
-    }
+    let popup = Paragraph::new(rows).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(MUTED))
+            .title(Span::styled(" commands ", Style::default().fg(TEXT_DIM))),
+    );
+    f.render_widget(popup, area);
 }
 
 fn draw_prompt_box(
@@ -1380,7 +1603,6 @@ fn draw_prompt_box(
     cursor_row: usize,
     cursor_col: usize,
 ) {
-    let active_name = app.selected_name().unwrap_or("none");
     let visible_rows = area.height.saturating_sub(2) as usize;
     let start_row = if cursor_row >= visible_rows {
         cursor_row - visible_rows + 1
@@ -1390,7 +1612,10 @@ fn draw_prompt_box(
 
     let display_lines: Vec<Line> = if app.input.is_empty() {
         vec![Line::from(Span::styled(
-            format!("Ask {active_name}...  (or @all <prompt> to compare)"),
+            format!(
+                "Message {} · or type /agent to switch...",
+                app.active.display_title()
+            ),
             Style::default().fg(MUTED),
         ))]
     } else {
@@ -1414,7 +1639,7 @@ fn draw_prompt_box(
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border_color))
             .title(Span::styled(
-                format!(" > {active_name} "),
+                format!(" > {} ", app.active.display_title()),
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )),
     );
@@ -1440,28 +1665,15 @@ fn draw_footer(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
 
     let k = Style::default().fg(TEXT_DIM).add_modifier(Modifier::BOLD);
     let d = Style::default().fg(MUTED);
-    let esc_label = if app
-        .selected_name()
-        .is_some_and(|n| app.running.contains_key(n))
-    {
-        "cancel"
-    } else {
-        "single"
-    };
+    let esc_label = if app.running.is_some() { "cancel" } else { "idle" };
 
     let line = Line::from(vec![
-        Span::styled(" Tab", k),
+        Span::styled(" /agent", k),
         Span::styled(" switch  ", d),
-        Span::styled("Enter", k),
-        Span::styled(" send  ", d),
-        Span::styled("Ctrl+B", k),
-        Span::styled(" all  ", d),
-        Span::styled("Ctrl+V", k),
-        Span::styled(" split  ", d),
+        Span::styled("/new", k),
+        Span::styled(" reset ctx  ", d),
         Span::styled("Ctrl+O", k),
         Span::styled(" tty  ", d),
-        Span::styled("Ctrl+N", k),
-        Span::styled(" attach  ", d),
         Span::styled("Esc", k),
         Span::styled(format!(" {esc_label}  "), d),
         Span::styled("F1", k),
@@ -1470,6 +1682,163 @@ fn draw_footer(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
         Span::styled(" quit", d),
     ]);
     f.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_agent_picker(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
+    let w = 74.min(area.width.saturating_sub(4));
+    let h = 22.min(area.height.saturating_sub(4));
+    let popup = centered_rect(w, h, area);
+    f.render_widget(Clear, popup);
+
+    let title_suffix = if app.catalog_refreshing {
+        format!(" {} refreshing... ", SPINNER[app.tick_count % SPINNER.len()])
+    } else {
+        " Ctrl+R refresh · Esc close ".to_string()
+    };
+
+    let outer = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(
+            " Select Agent / Model ",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .title_bottom(Span::styled(title_suffix, Style::default().fg(MUTED)));
+    f.render_widget(outer, popup);
+
+    let inner = popup.inner(Margin {
+        vertical: 1,
+        horizontal: 1,
+    });
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Search input
+            Constraint::Length(1), // Divider
+            Constraint::Min(3),    // Grouped list
+        ])
+        .split(inner);
+
+    let search_line = if app.picker_query.is_empty() {
+        Line::from(vec![
+            Span::styled(" ⌕ ", Style::default().fg(ACCENT)),
+            Span::styled("Type to filter providers or models...", Style::default().fg(MUTED)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(" ⌕ ", Style::default().fg(ACCENT)),
+            Span::styled(app.picker_query.as_str(), Style::default().fg(Color::White)),
+        ])
+    };
+    f.render_widget(Paragraph::new(search_line), sections[0]);
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(sections[1].width as usize),
+            Style::default().fg(BG_SURFACE),
+        )),
+        sections[1],
+    );
+
+    let rows = app.build_picker_rows();
+    if rows.is_empty() {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                "  No matching agents or models.",
+                Style::default().fg(MUTED),
+            )),
+            sections[2],
+        );
+    } else {
+        let mut selectable_counter = 0usize;
+        let mut selected_row_idx = 0usize;
+        let mut rendered: Vec<Line> = Vec::new();
+
+        for row in rows {
+            match row {
+                PickerRow::Header {
+                    provider,
+                    available,
+                    count,
+                } => {
+                    let dot = if available { "●" } else { "○" };
+                    let color = if available { GREEN } else { MUTED };
+                    let status = if available { "ready" } else { "not installed" };
+                    rendered.push(Line::from(vec![
+                        Span::styled(format!(" {dot} "), Style::default().fg(color)),
+                        Span::styled(
+                            provider,
+                            Style::default()
+                                .fg(if available { Color::White } else { MUTED })
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("  ({count} · {status})"),
+                            Style::default().fg(MUTED),
+                        ),
+                    ]));
+                }
+                PickerRow::Item(cat_idx) => {
+                    let entry = &app.catalog[cat_idx];
+                    let is_cursor = selectable_counter == app.picker_selected;
+                    let is_active = *entry == app.active;
+                    if is_cursor {
+                        selected_row_idx = rendered.len();
+                    }
+                    selectable_counter += 1;
+
+                    let bg = if is_cursor { BG_SELECT } else { Color::Reset };
+                    let marker = if is_active { "✓ " } else { "  " };
+                    let kind_tag = match entry.kind {
+                        EntryKind::Agent => "@agent ",
+                        EntryKind::Default => "",
+                        EntryKind::Model => "",
+                    };
+                    let id_hint = entry
+                        .id
+                        .as_deref()
+                        .filter(|id| *id != entry.label.as_str())
+                        .map(|id| format!("  {id}"))
+                        .unwrap_or_default();
+
+                    let fg = if !entry.available {
+                        MUTED
+                    } else if is_cursor {
+                        Color::White
+                    } else {
+                        TEXT
+                    };
+
+                    rendered.push(Line::from(vec![
+                        Span::styled(format!("   {marker}"), Style::default().fg(GREEN).bg(bg)),
+                        Span::styled(kind_tag, Style::default().fg(LAVENDER).bg(bg)),
+                        Span::styled(
+                            entry.label.clone(),
+                            Style::default()
+                                .fg(fg)
+                                .bg(bg)
+                                .add_modifier(if is_cursor { Modifier::BOLD } else { Modifier::empty() }),
+                        ),
+                        Span::styled(id_hint, Style::default().fg(MUTED).bg(bg)),
+                    ]));
+                }
+            }
+        }
+
+        let visible_h = sections[2].height as usize;
+        if selected_row_idx < app.picker_scroll {
+            app.picker_scroll = selected_row_idx;
+        } else if selected_row_idx >= app.picker_scroll + visible_h {
+            app.picker_scroll = selected_row_idx + 1 - visible_h;
+        }
+
+        let list = Paragraph::new(rendered).scroll((app.picker_scroll as u16, 0));
+        f.render_widget(list, sections[2]);
+    }
+
+    let q_len = app.picker_query.chars().count() as u16;
+    let cx = (sections[0].x + 3 + q_len).min(sections[0].x + sections[0].width.saturating_sub(1));
+    f.set_cursor_position(Position::new(cx, sections[0].y));
 }
 
 fn draw_attach_modal(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
@@ -1510,25 +1879,24 @@ fn draw_attach_modal(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
 }
 
 fn draw_help_modal(f: &mut ratatui::Frame, area: Rect) {
-    let popup = centered_rect(60, 17, area);
+    let popup = centered_rect(62, 16, area);
     f.render_widget(Clear, popup);
     let k = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
     let d = Style::default().fg(TEXT);
     let rows = vec![
-        Line::from(vec![Span::styled("  Enter            ", k), Span::styled("Send prompt (@agent / @all supported)", d)]),
+        Line::from(vec![Span::styled("  /agent (Ctrl+P)  ", k), Span::styled("Search & switch provider / model", d)]),
+        Line::from(vec![Span::styled("  /new (Ctrl+N)    ", k), Span::styled("Start fresh conversation (reset context)", d)]),
+        Line::from(vec![Span::styled("  /clear (Ctrl+L)  ", k), Span::styled("Clear conversation view", d)]),
+        Line::from(vec![Span::styled("  /attach          ", k), Span::styled("Attach custom CLI agent", d)]),
+        Line::from(vec![Span::styled("  /tty (Ctrl+O)    ", k), Span::styled("Drop into active provider native TTY", d)]),
+        Line::from(vec![Span::styled("  /reload (Ctrl+R) ", k), Span::styled("Reload config & rediscover models", d)]),
+        Line::from(vec![Span::styled("  Enter            ", k), Span::styled("Send message with full context", d)]),
         Line::from(vec![Span::styled("  Shift/Alt+Enter  ", k), Span::styled("Insert newline in prompt", d)]),
-        Line::from(vec![Span::styled("  Tab / Shift+Tab  ", k), Span::styled("Switch agent (or complete @mention)", d)]),
-        Line::from(vec![Span::styled("  Alt+1..9 / Click ", k), Span::styled("Jump straight to agent pill", d)]),
-        Line::from(vec![Span::styled("  Up / Down        ", k), Span::styled("Switch agent if empty, else history", d)]),
-        Line::from(vec![Span::styled("  Ctrl+B           ", k), Span::styled("Broadcast prompt to all ready agents", d)]),
-        Line::from(vec![Span::styled("  Ctrl+V / F2      ", k), Span::styled("Toggle side-by-side split view", d)]),
-        Line::from(vec![Span::styled("  Ctrl+O           ", k), Span::styled("Open selected agent native TTY", d)]),
-        Line::from(vec![Span::styled("  Ctrl+N           ", k), Span::styled("Attach a new CLI agent", d)]),
-        Line::from(vec![Span::styled("  Ctrl+L           ", k), Span::styled("Clear selected agent output", d)]),
-        Line::from(vec![Span::styled("  Ctrl+R           ", k), Span::styled("Reload agents.toml", d)]),
-        Line::from(vec![Span::styled("  PgUp / PgDn      ", k), Span::styled("Scroll output (mouse wheel works too)", d)]),
-        Line::from(vec![Span::styled("  Esc              ", k), Span::styled("Cancel running agent / close overlay", d)]),
+        Line::from(vec![Span::styled("  Up / Down        ", k), Span::styled("Prompt history", d)]),
+        Line::from(vec![Span::styled("  PgUp/PgDn/Wheel  ", k), Span::styled("Scroll conversation", d)]),
+        Line::from(vec![Span::styled("  Esc              ", k), Span::styled("Cancel running turn / close popup", d)]),
         Line::from(vec![Span::styled("  Ctrl+Q / Ctrl+C  ", k), Span::styled("Quit agentctl", d)]),
+        Line::default(),
         Line::from(Span::styled("  Press Esc or F1 to close", Style::default().fg(MUTED))),
     ];
     let modal = Paragraph::new(rows).block(
@@ -1537,7 +1905,7 @@ fn draw_help_modal(f: &mut ratatui::Frame, area: Rect) {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(ACCENT))
             .title(Span::styled(
-                " agentctl shortcuts ",
+                " agentctl help ",
                 Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
             )),
     );
@@ -1560,6 +1928,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn contextual_prompt_omits_wrapper_on_first_turn() {
+        let prompt = build_contextual_prompt(&[], "hello", 1000);
+        assert_eq!(prompt, "hello");
+    }
+
+    #[test]
+    fn contextual_prompt_carries_multi_provider_history() {
+        let history = vec![
+            ChatMessage {
+                role: MsgRole::User,
+                provider: "agy".into(),
+                model_label: "Gemini Helium (High)".into(),
+                content: "My project is agentctl.".into(),
+                stderr: String::new(),
+                duration_ms: None,
+                exit_code: None,
+                streaming: false,
+            },
+            ChatMessage {
+                role: MsgRole::Assistant,
+                provider: "agy".into(),
+                model_label: "Gemini Helium (High)".into(),
+                content: "Got it, agentctl is a Rust CLI.".into(),
+                stderr: String::new(),
+                duration_ms: Some(120),
+                exit_code: Some(0),
+                streaming: false,
+            },
+        ];
+        let prompt = build_contextual_prompt(&history, "What language is it in?", 2000);
+        assert!(prompt.contains("My project is agentctl."));
+        assert!(prompt.contains("Assistant (agy · Gemini Helium (High))"));
+        assert!(prompt.contains("<latest_user_message>\nWhat language is it in?\n</latest_user_message>"));
+    }
+
+    #[test]
     fn wrap_input_handles_newlines_and_width() {
         let (lines, row, col) = wrap_input("abcdef\nghi", 9, 4);
         assert_eq!(lines, vec!["abcd", "ef", "ghi"]);
@@ -1567,56 +1971,14 @@ mod tests {
     }
 
     #[test]
-    fn markdown_renders_code_and_headings() {
-        let entries = vec![
-            LogEntry {
-                kind: LogKind::Stdout,
-                text: "# Title".into(),
-            },
-            LogEntry {
-                kind: LogKind::Stdout,
-                text: "- use `agentctl` **now**".into(),
-            },
-            LogEntry {
-                kind: LogKind::Stdout,
-                text: "```rs".into(),
-            },
-            LogEntry {
-                kind: LogKind::Stdout,
-                text: "let x = 1;".into(),
-            },
-            LogEntry {
-                kind: LogKind::Stdout,
-                text: "```".into(),
-            },
-        ];
-        let lines = build_log_lines(&entries);
-        assert_eq!(lines.len(), 5);
-    }
+    fn slash_command_matches_prefix_and_backslash() {
+        let mut app = AppState::new(RegistryConfig::default());
+        app.insert_str("/ag");
+        assert_eq!(app.slash_matches()[0].cmd, "/agent");
 
-    #[test]
-    fn mention_autocomplete_matches_prefix() {
-        let mut cfg = RegistryConfig::default();
-        cfg.agents.clear();
-        cfg.attach(
-            "agy".into(),
-            AgentSpec {
-                command: "echo".into(),
-                args: vec![],
-                run_args: vec![],
-                interactive_args: vec![],
-                prompt_mode: PromptMode::Argv,
-                prompt_flag: None,
-                workdir: None,
-                env: BTreeMap::new(),
-                description: None,
-                enabled: true,
-            },
-        );
-        let mut app = AppState::new(cfg);
-        app.insert_str("@a");
-        assert_eq!(app.mention_matches(), vec!["all", "agy"]);
-        assert!(app.complete_mention());
-        assert_eq!(app.input, "@all ");
+        app.input.clear();
+        app.cursor = 0;
+        app.insert_str("\\ag");
+        assert_eq!(app.slash_matches()[0].cmd, "/agent");
     }
 }

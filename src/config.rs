@@ -37,6 +37,18 @@ pub struct AgentSpec {
     /// Flag name when `prompt_mode == PromptMode::Flag` (e.g. "-p").
     #[serde(default)]
     pub prompt_flag: Option<String>,
+    /// Optional flag used to select a provider model (e.g. "--model" or "-m").
+    #[serde(default)]
+    pub model_flag: Option<String>,
+    /// Optional flag used to select a sub-agent (e.g. "--agent").
+    #[serde(default)]
+    pub agent_flag: Option<String>,
+    /// Optional default model slug for this provider.
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Optional static model list configured by the user.
+    #[serde(default)]
+    pub models: Vec<String>,
     /// Optional working directory override.
     #[serde(default)]
     pub workdir: Option<PathBuf>,
@@ -75,9 +87,49 @@ impl AgentSpec {
 
     /// Build argv and optional stdin payload for a non-interactive prompt run.
     pub fn build_run_invocation(&self, prompt: &str, extra_args: &[String]) -> (Vec<String>, Option<String>) {
+        self.build_run_invocation_with_selection(prompt, None, None, extra_args)
+    }
+
+    /// Build argv and optional stdin payload with an optional model or sub-agent selection.
+    pub fn build_run_invocation_with_selection(
+        &self,
+        prompt: &str,
+        model: Option<&str>,
+        agent_id: Option<&str>,
+        extra_args: &[String],
+    ) -> (Vec<String>, Option<String>) {
         let mut argv = Vec::new();
-        argv.extend(self.args.iter().cloned());
+        let mut base_args = self.args.clone();
+
+        // Ollama passes model as positional arg right after `run` (e.g. `ollama run llama3.2`).
+        if let Some(m) = model
+            && self.model_flag.is_none()
+            && self.command == "ollama"
+            && base_args.first().map(|s| s.as_str()) == Some("run")
+        {
+            if base_args.len() >= 2 {
+                base_args[1] = m.to_string();
+            } else {
+                base_args.push(m.to_string());
+            }
+        }
+
+        argv.extend(base_args);
         argv.extend(self.run_args.iter().cloned());
+
+        if let Some(m) = model
+            && let Some(flag) = &self.model_flag
+        {
+            argv.push(flag.clone());
+            argv.push(m.to_string());
+        }
+
+        if let Some(aid) = agent_id
+            && let Some(flag) = &self.agent_flag
+        {
+            argv.push(flag.clone());
+            argv.push(aid.to_string());
+        }
 
         let mut stdin_payload = None;
         if !prompt.is_empty() {
@@ -149,6 +201,10 @@ pub fn builtin_presets() -> BTreeMap<String, AgentSpec> {
             interactive_args: vec![],
             prompt_mode: PromptMode::Flag,
             prompt_flag: Some("-p".to_string()),
+            model_flag: Some("--model".to_string()),
+            agent_flag: None,
+            default_model: None,
+            models: vec![],
             workdir: None,
             env: BTreeMap::new(),
             description: Some("Anthropic Claude Code CLI".to_string()),
@@ -165,6 +221,10 @@ pub fn builtin_presets() -> BTreeMap<String, AgentSpec> {
             interactive_args: vec![],
             prompt_mode: PromptMode::Argv,
             prompt_flag: None,
+            model_flag: Some("-m".to_string()),
+            agent_flag: None,
+            default_model: None,
+            models: vec![],
             workdir: None,
             env: BTreeMap::new(),
             description: Some("OpenAI Codex CLI".to_string()),
@@ -181,6 +241,10 @@ pub fn builtin_presets() -> BTreeMap<String, AgentSpec> {
             interactive_args: vec![],
             prompt_mode: PromptMode::Flag,
             prompt_flag: Some("-p".to_string()),
+            model_flag: Some("-m".to_string()),
+            agent_flag: None,
+            default_model: None,
+            models: vec![],
             workdir: None,
             env: BTreeMap::new(),
             description: Some("Google Gemini CLI".to_string()),
@@ -197,6 +261,10 @@ pub fn builtin_presets() -> BTreeMap<String, AgentSpec> {
             interactive_args: vec![],
             prompt_mode: PromptMode::Flag,
             prompt_flag: Some("-p".to_string()),
+            model_flag: Some("--model".to_string()),
+            agent_flag: Some("--agent".to_string()),
+            default_model: None,
+            models: vec![],
             workdir: None,
             env: BTreeMap::new(),
             description: Some("Google Antigravity CLI".to_string()),
@@ -213,6 +281,10 @@ pub fn builtin_presets() -> BTreeMap<String, AgentSpec> {
             interactive_args: vec![],
             prompt_mode: PromptMode::Argv,
             prompt_flag: None,
+            model_flag: None,
+            agent_flag: None,
+            default_model: Some("llama3.2".to_string()),
+            models: vec![],
             workdir: None,
             env: BTreeMap::new(),
             description: Some("Local Ollama runner".to_string()),
@@ -307,6 +379,13 @@ mod tests {
         let (argv, stdin) = codex.build_run_invocation("fix bug", &[]);
         assert_eq!(argv, vec!["exec", "--skip-git-repo-check", "fix bug"]);
         assert!(stdin.is_none());
+
+        let (argv_model, _) = codex.build_run_invocation_with_selection("fix bug", Some("gpt-5.5"), None, &[]);
+        assert_eq!(argv_model, vec!["exec", "--skip-git-repo-check", "-m", "gpt-5.5", "fix bug"]);
+
+        let agy = presets.get("agy").unwrap();
+        let (argv_agy, _) = agy.build_run_invocation_with_selection("hi", Some("gemini-helium-high"), None, &[]);
+        assert_eq!(argv_agy, vec!["--model", "gemini-helium-high", "-p", "hi"]);
     }
 
     #[test]
@@ -318,6 +397,10 @@ mod tests {
             interactive_args: vec![],
             prompt_mode: PromptMode::Stdin,
             prompt_flag: None,
+            model_flag: None,
+            agent_flag: None,
+            default_model: None,
+            models: vec![],
             workdir: None,
             env: BTreeMap::new(),
             description: None,

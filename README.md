@@ -64,27 +64,31 @@ prompt_mode = "flag" # "argv" | "flag" | "stdin"
 prompt_flag = "-p"
 ```
 
-## TUI Keybindings
+## TUI Keybindings & Commands
 
-No modal switching: start typing immediately. Ready agents are sorted first.
+Clean Antigravity-style unified chat: no cluttered top tabs, continuous shared context across every provider/model switch.
 
-| Key | Action |
+| Command / Key | Action |
 |---|---|
-| `Enter` | Send prompt (`@agent ...` or `@all ...` routes inline) |
-| `Shift+Enter` / `Alt+Enter` | Insert newline (bracketed paste also supported) |
-| `Tab` / `Shift+Tab` | Switch next / previous agent (or autocomplete `@mention`) |
-| `Alt+1..9` or Click | Jump to agent pill directly |
-| `Up` / `Down` | Switch agent when empty, else prompt history |
-| `Ctrl+B` | Broadcast prompt to all ready agents (auto-opens split view) |
-| `Ctrl+V` / `F2` | Toggle side-by-side split compare view |
-| `Ctrl+O` | Drop into selected agent's native interactive TTY |
-| `Ctrl+N` | Attach new agent (`name=command [args...]`) |
-| `Ctrl+L` | Clear current agent output |
-| `Ctrl+R` | Reload `agents.toml` |
-| `PgUp` / `PgDn` / Wheel | Scroll output |
-| `Esc` | Cancel running agent (or close overlay / exit split view) |
-| `F1` | Open shortcut help overlay |
+| `/agent` (`Ctrl+P` / `F2`) | Open searchable picker of all discovered providers, models & sub-agents |
+| `/new` (`Ctrl+N`) | Start fresh conversation (reset context) |
+| `/clear` (`Ctrl+L`) | Clear screen view |
+| `/attach` | Attach custom CLI agent (`name=command [args...]`) |
+| `/tty` (`Ctrl+O`) | Drop into active provider's native interactive TTY |
+| `/reload` (`Ctrl+R`) | Reload `agents.toml` and refresh provider model catalog |
+| `Enter` | Send message (automatically preserves context across switches) |
+| `Shift+Enter` / `Alt+Enter` | Insert newline (bracketed paste supported) |
+| `Up` / `Down` | Prompt history |
+| `PgUp` / `PgDn` / Wheel | Scroll conversation |
+| `Esc` | Cancel running turn or close overlay |
+| `F1` | Open help overlay |
 | `Ctrl+Q` / `Ctrl+C` | Quit |
+
+Dynamic discovery automatically loads models/agents from your logged-in CLIs:
+- `agy`: `agy models` and `agy agents`
+- `codex`: `~/.codex/models_cache.json`
+- `ollama`: `ollama list`
+- `claude` / `gemini`: sensible model aliases + custom `models = [...]` in `agents.toml`
 
 ## License
 

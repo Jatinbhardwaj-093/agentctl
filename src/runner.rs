@@ -14,6 +14,8 @@ use tokio::sync::mpsc::UnboundedSender;
 pub struct RunOptions {
     pub cwd: Option<PathBuf>,
     pub timeout: Duration,
+    pub model: Option<String>,
+    pub agent_id: Option<String>,
     pub extra_args: Vec<String>,
     pub env: BTreeMap<String, String>,
 }
@@ -23,6 +25,8 @@ impl Default for RunOptions {
         Self {
             cwd: None,
             timeout: Duration::from_secs(300),
+            model: None,
+            agent_id: None,
             extra_args: Vec::new(),
             env: BTreeMap::new(),
         }
@@ -30,6 +34,7 @@ impl Default for RunOptions {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub enum StreamEvent {
     StdoutLine { agent: String, line: String },
     StderrLine { agent: String, line: String },
@@ -56,7 +61,12 @@ pub async fn run_agent(
     tx: Option<UnboundedSender<StreamEvent>>,
 ) -> Result<RunResult> {
     let start = Instant::now();
-    let (argv, stdin_payload) = spec.build_run_invocation(prompt, &opts.extra_args);
+    let (argv, stdin_payload) = spec.build_run_invocation_with_selection(
+        prompt,
+        opts.model.as_deref(),
+        opts.agent_id.as_deref(),
+        &opts.extra_args,
+    );
 
     let mut cmd = Command::new(&spec.command);
     cmd.args(&argv)
