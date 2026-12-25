@@ -39,6 +39,7 @@ impl Default for RunOptions {
 #[allow(dead_code)]
 pub enum StreamEvent {
     StdoutLine { agent: String, line: String },
+    StdoutDelta { agent: String, delta: String },
     StderrLine { agent: String, line: String },
     Finished(RunResult),
 }

@@ -3,6 +3,7 @@ use crate::config::{AgentSpec, PromptMode, RegistryConfig, config_path};
 use crate::memory::{self, SavedSession, Skill, StoredMessage};
 use crate::runner::{RunOptions, RunResult, StreamEvent, exec_interactive, run_agent};
 use crate::theme::{self, THEMES, Theme};
+use crate::warm::WarmAgy;
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
@@ -26,8 +27,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio::task::AbortHandle;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -170,6 +172,7 @@ struct AppState {
     skills: Vec<Skill>,
     active_skills: Vec<String>,
     messages: Vec<ChatMessage>,
+    warm_agy: Arc<Mutex<Option<WarmAgy>>>,
     running: Option<RunningJob>,
     input: String,
     cursor: usize,
@@ -232,6 +235,7 @@ impl AppState {
             skills,
             active_skills: Vec::new(),
             messages: Vec::new(),
+            warm_agy: Arc::new(Mutex::new(None)),
             running: None,
             input: String::new(),
             cursor: 0,
@@ -524,11 +528,48 @@ impl AppState {
         rows
     }
 
+    fn reset_warm_agy(&self) {
+        if let Ok(mut guard) = self.warm_agy.try_lock() {
+            *guard = None;
+        }
+    }
+
+    fn prewarm_if_agy(&self) {
+        if self.active.provider != "agy" && self.config.agents.get("agy").is_none() {
+            return;
+        }
+        let Some(spec) = self.config.agents.get(&self.active.provider).cloned() else {
+            return;
+        };
+        if spec.command != "agy" || !spec.is_available() {
+            return;
+        }
+        let provider = self.active.provider.clone();
+        let model = self.active.model_arg().map(|s| s.to_string());
+        let agent_id = self.active.agent_arg().map(|s| s.to_string());
+        let slot = Arc::clone(&self.warm_agy);
+        tokio::spawn(async move {
+            let mut guard = slot.lock().await;
+            let already_warm = guard
+                .as_mut()
+                .is_some_and(|w| w.matches(&provider, model.as_deref(), agent_id.as_deref()) && !w.is_dead());
+            if !already_warm
+                && let Ok(fresh) = WarmAgy::spawn(&provider, &spec, model.as_deref(), agent_id.as_deref())
+            {
+                *guard = Some(fresh);
+            }
+        });
+    }
+
     fn switch_to(&mut self, entry: CatalogEntry) {
         let changed = self.active != entry;
         let label = entry.display_title();
         let turns = self.context_turns();
         self.active = entry;
+        if changed {
+            self.reset_warm_agy();
+            self.prewarm_if_agy();
+        }
         if changed && turns > 0 {
             self.push_system_note(format!("Switched to {label} · keeping {turns} turn(s) of context"));
         }
@@ -538,6 +579,8 @@ impl AppState {
     fn cancel_running(&mut self) -> bool {
         if let Some(job) = self.running.take() {
             job.abort.abort();
+            // Reset warm process after abort so next turn never reads stale bytes.
+            self.reset_warm_agy();
             let elapsed = job.started_at.elapsed().as_millis();
             if let Some(msg) = self.messages.get_mut(job.msg_index) {
                 msg.streaming = false;
@@ -725,6 +768,7 @@ async fn tui_loop(
     let mut tick = tokio::time::interval(Duration::from_millis(80));
 
     spawn_catalog_refresh(app.config.clone(), tx.clone());
+    app.prewarm_if_agy();
 
     loop {
         if app.should_quit {
@@ -862,6 +906,11 @@ fn handle_stream_event(app: &mut AppState, ev: StreamEvent) {
                 msg.content.push_str(&line);
             }
         }
+        StreamEvent::StdoutDelta { delta, .. } => {
+            if let Some(msg) = app.messages.get_mut(msg_idx) {
+                msg.content.push_str(&delta);
+            }
+        }
         StreamEvent::StderrLine { line, .. } => {
             if let Some(msg) = app.messages.get_mut(msg_idx) {
                 if !msg.stderr.is_empty() {
@@ -873,6 +922,9 @@ fn handle_stream_event(app: &mut AppState, ev: StreamEvent) {
         StreamEvent::Finished(res) => {
             app.running = None;
             if let Some(msg) = app.messages.get_mut(msg_idx) {
+                while msg.content.ends_with('\n') {
+                    msg.content.pop();
+                }
                 msg.streaming = false;
                 msg.duration_ms = Some(res.duration_ms);
                 msg.exit_code = Some(if res.timed_out { 124 } else { res.exit_code });
@@ -946,7 +998,7 @@ fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<A
         role: MsgRole::User,
         provider: provider.clone(),
         model_label: model_label.clone(),
-        content: prompt,
+        content: prompt.clone(),
         stderr: String::new(),
         duration_ms: None,
         exit_code: None,
@@ -978,7 +1030,32 @@ fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<A
 
     let timeout = Duration::from_secs(app.config.timeout_secs);
     let cmd_name = spec.command.clone();
+    let warm_slot = Arc::clone(&app.warm_agy);
     let handle = tokio::spawn(async move {
+        // Fast path: reuse persistent warm `agy` stream-json daemon (eliminates ~8-10s cold start).
+        if spec.command == "agy" {
+            let mut guard = warm_slot.lock().await;
+            let matches_alive = guard.as_mut().is_some_and(|w| {
+                w.matches(&provider, model.as_deref(), agent_id.as_deref()) && !w.is_dead()
+            });
+            if !matches_alive {
+                *guard = WarmAgy::spawn(&provider, &spec, model.as_deref(), agent_id.as_deref()).ok();
+            }
+            if let Some(worker) = guard.as_mut() {
+                let to_send = if worker.turns_sent == 0 {
+                    contextual_prompt.as_str()
+                } else {
+                    prompt.as_str()
+                };
+                match worker.send_turn(to_send, timeout, stx.clone()).await {
+                    Ok(_) => return,
+                    Err(_) => {
+                        *guard = None;
+                    }
+                }
+            }
+        }
+
         let opts = RunOptions {
             timeout,
             model,
@@ -1270,11 +1347,13 @@ fn handle_submit(
             }
             "/new" | "/reset" => {
                 app.cancel_running();
+                app.reset_warm_agy();
                 app.messages.clear();
                 app.session_id = memory::new_session_id();
                 app.scroll = 0;
                 app.max_scroll = 0;
                 app.auto_scroll = true;
+                app.prewarm_if_agy();
                 app.set_toast("Started new conversation (context cleared)");
                 return Ok(false);
             }
@@ -1302,6 +1381,7 @@ fn handle_submit(
                     app.catalog_refreshing = true;
                     app.set_toast("Reloading config & provider models...");
                     spawn_catalog_refresh(app.config.clone(), tx.clone());
+    app.prewarm_if_agy();
                 }
                 return Ok(false);
             }
@@ -1435,11 +1515,13 @@ fn handle_key(
         }
         KeyCode::Char('n') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.cancel_running();
+            app.reset_warm_agy();
             app.messages.clear();
             app.session_id = memory::new_session_id();
             app.scroll = 0;
             app.max_scroll = 0;
             app.auto_scroll = true;
+            app.prewarm_if_agy();
             app.set_toast("Started new conversation");
         }
         KeyCode::Char('l') if modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1452,6 +1534,7 @@ fn handle_key(
             app.catalog_refreshing = true;
             app.set_toast("Refreshing provider models...");
             spawn_catalog_refresh(app.config.clone(), tx.clone());
+    app.prewarm_if_agy();
         }
         KeyCode::PageUp => {
             app.auto_scroll = false;
@@ -1526,6 +1609,7 @@ fn handle_picker_key(
         KeyCode::Char('r') if modifiers.contains(KeyModifiers::CONTROL) => {
             app.catalog_refreshing = true;
             spawn_catalog_refresh(app.config.clone(), tx.clone());
+    app.prewarm_if_agy();
         }
         KeyCode::Left => {
             if let Some(&cat_idx) = filtered.get(app.picker_selected)
@@ -1657,6 +1741,7 @@ fn handle_attach_key(
                     }
                     app.catalog_refreshing = true;
                     spawn_catalog_refresh(app.config.clone(), tx.clone());
+    app.prewarm_if_agy();
                     app.set_toast(format!(
                         "Attached '{}' ({})",
                         name,

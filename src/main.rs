@@ -4,6 +4,7 @@ mod memory;
 mod runner;
 mod theme;
 mod tui;
+mod warm;
 
 use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
@@ -290,6 +291,11 @@ async fn main() -> Result<()> {
                     while let Some(ev) = rx.recv().await {
                         match ev {
                             StreamEvent::StdoutLine { line, .. } => println!("{line}"),
+                            StreamEvent::StdoutDelta { delta, .. } => {
+                                use std::io::Write;
+                                print!("{delta}");
+                                let _ = io::stdout().flush();
+                            }
                             StreamEvent::StderrLine { line, .. } => eprintln!("{line}"),
                             StreamEvent::Finished(_) => {}
                         }
