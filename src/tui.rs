@@ -6,8 +6,8 @@ use crate::theme::{self, THEMES, Theme};
 use crate::warm::WarmAgy;
 use anyhow::Result;
 use crossterm::event::{
-    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEventKind,
+    KeyModifiers,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -19,10 +19,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-    Wrap,
-};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -730,12 +727,8 @@ fn spawn_catalog_refresh(config: RegistryConfig, tx: mpsc::UnboundedSender<AppEv
 fn enter_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableMouseCapture,
-        EnableBracketedPaste
-    )?;
+    // Do NOT enable mouse capture so native terminal click-and-drag text selection works.
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     Ok(Terminal::new(backend)?)
 }
@@ -745,7 +738,6 @@ fn leave_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Resu
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture,
         DisableBracketedPaste
     )?;
     terminal.show_cursor()?;
@@ -844,22 +836,6 @@ async fn tui_loop(
                                     events = EventStream::new();
                                 }
                             }
-                        }
-                    }
-                    Event::Mouse(mouse) if app.overlay == Overlay::None => {
-                        match mouse.kind {
-                            MouseEventKind::ScrollUp => {
-                                app.auto_scroll = false;
-                                app.scroll = app.scroll.saturating_sub(3);
-                            }
-                            MouseEventKind::ScrollDown => {
-                                let next = app.scroll.saturating_add(3).min(app.max_scroll);
-                                app.scroll = next;
-                                if next >= app.max_scroll {
-                                    app.auto_scroll = true;
-                                }
-                            }
-                            _ => {}
                         }
                     }
                     _ => {}
@@ -2136,8 +2112,8 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut AppState) {
     if slash_height > 0 {
         constraints.push(Constraint::Length(slash_height + 2));
     }
-    // 1 line hairline divider + 1..5 input lines (no heavy 4-sided box).
-    constraints.push(Constraint::Length(prompt_lines_height + 1));
+    // 1 top hairline + 1..5 input lines + 1 bottom hairline.
+    constraints.push(Constraint::Length(prompt_lines_height + 2));
     constraints.push(Constraint::Length(1));
 
     let root = Layout::default()
@@ -2215,18 +2191,6 @@ fn draw_chat(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
         .wrap(Wrap { trim: false })
         .scroll((effective_scroll.min(u16::MAX as usize) as u16, 0));
     f.render_widget(widget, chat_area);
-
-    if max_scroll > 0 {
-        let mut sb_state = ScrollbarState::new(max_scroll).position(effective_scroll);
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some("│"))
-            .thumb_symbol("█")
-            .track_style(Style::default().fg(t.bg_surface))
-            .thumb_style(Style::default().fg(t.muted));
-        f.render_stateful_widget(scrollbar, area, &mut sb_state);
-    }
 }
 
 fn draw_slash_popup(
@@ -2302,7 +2266,13 @@ fn draw_prompt_box(
         x: area.x,
         y: area.y + 1,
         width: area.width,
-        height: area.height.saturating_sub(1),
+        height: area.height.saturating_sub(2),
+    };
+    let bottom_rule_area = Rect {
+        x: area.x,
+        y: area.y + area.height.saturating_sub(1),
+        width: area.width,
+        height: 1,
     };
     let visible_rows = input_area.height as usize;
     let start_row = if cursor_row >= visible_rows {
@@ -2345,6 +2315,13 @@ fn draw_prompt_box(
     };
 
     f.render_widget(Paragraph::new(display_lines), input_area);
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            "─".repeat(area.width as usize),
+            Style::default().fg(rule_color),
+        )),
+        bottom_rule_area,
+    );
 
     if app.overlay == Overlay::None {
         let max_x = input_area.x + input_area.width.saturating_sub(1);
@@ -2356,14 +2333,6 @@ fn draw_prompt_box(
 
 fn draw_footer(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
     let t = app.theme;
-    if let Some(toast) = app.active_toast() {
-        let bar = Paragraph::new(Line::from(Span::styled(
-            format!(" {toast}"),
-            Style::default().fg(t.amber),
-        )));
-        f.render_widget(bar, area);
-        return;
-    }
 
     let dot = if app.running.is_some() {
         SPINNER[app.tick_count % SPINNER.len()]
@@ -2380,38 +2349,52 @@ fn draw_footer(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
         t.muted
     };
 
-    let mut left_spans = vec![
+    // Left side: hints / shortcuts (or toast message).
+    // Right side: active model dot + name + line-dot effort meter.
+    let mut left_spans: Vec<Span<'static>> = Vec::new();
+    let left_len: usize;
+    if let Some(toast) = app.active_toast() {
+        let msg = format!(" {toast}");
+        left_len = msg.chars().count();
+        left_spans.push(Span::styled(msg, Style::default().fg(t.amber)));
+    } else {
+        let hint = " /help · /agent · /theme · Shift+Tab effort";
+        left_len = hint.chars().count();
+        left_spans.push(Span::styled(hint, Style::default().fg(t.muted)));
+    }
+
+    let mut right_spans = vec![
         Span::styled(format!("{dot} "), Style::default().fg(dot_color)),
         Span::styled(app.active.display_title(), Style::default().fg(t.text_dim)),
     ];
-    let mut left_len = 2 + app.active.display_title().chars().count();
+    let mut right_len = 2 + app.active.display_title().chars().count();
 
     if !app.active.efforts.is_empty() {
         let meter = effort_meter_spans(&app.active, t, Color::Reset, true);
-        left_len += 2 + meter.iter().map(|s| s.content.chars().count()).sum::<usize>();
-        left_spans.push(Span::raw("  "));
-        left_spans.extend(meter);
+        right_len += 2 + meter.iter().map(|s| s.content.chars().count()).sum::<usize>();
+        right_spans.push(Span::raw("  "));
+        right_spans.extend(meter);
     }
 
     let turns = app.context_turns();
     if turns > 0 {
         let tag = format!(" · {turns}");
-        left_len += tag.chars().count();
-        left_spans.push(Span::styled(tag, Style::default().fg(t.muted)));
+        right_len += tag.chars().count();
+        right_spans.push(Span::styled(tag, Style::default().fg(t.muted)));
     }
     if app.catalog_refreshing {
         let sync = format!("  {}", SPINNER[app.tick_count % SPINNER.len()]);
-        left_len += sync.chars().count();
-        left_spans.push(Span::styled(sync, Style::default().fg(t.muted)));
+        right_len += sync.chars().count();
+        right_spans.push(Span::styled(sync, Style::default().fg(t.muted)));
     }
+    right_spans.push(Span::raw(" "));
+    right_len += 1;
 
-    let right_text = "/help ";
-    let used = left_len + right_text.chars().count();
-    let pad = (area.width as usize).saturating_sub(used);
-
-    left_spans.push(Span::raw(" ".repeat(pad)));
-    left_spans.push(Span::styled(right_text, Style::default().fg(t.muted)));
-    f.render_widget(Paragraph::new(Line::from(left_spans)), area);
+    let pad = (area.width as usize).saturating_sub(left_len + right_len);
+    let mut line_spans = left_spans;
+    line_spans.push(Span::raw(" ".repeat(pad)));
+    line_spans.extend(right_spans);
+    f.render_widget(Paragraph::new(Line::from(line_spans)), area);
 }
 
 /// Render a progressive line-dot reasoning effort gauge (e.g. `●─●─○─○ medium`).
