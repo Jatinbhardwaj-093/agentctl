@@ -1899,7 +1899,7 @@ fn render_markdown_body(body: &str, t: &Theme) -> Vec<Line<'static>> {
     lines
 }
 
-fn build_message_lines(app: &AppState) -> Vec<Line<'static>> {
+fn build_message_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
     let t = app.theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let spinner_frame = SPINNER[app.tick_count % SPINNER.len()];
@@ -1910,11 +1910,10 @@ fn build_message_lines(app: &AppState) -> Vec<Line<'static>> {
         }
         match msg.role {
             MsgRole::User => {
-                for (li, part) in msg.content.split('\n').enumerate() {
-                    let prefix = if li == 0 { "▌ You  " } else { "▌      " };
+                for part in msg.content.split('\n') {
                     lines.push(Line::from(vec![
                         Span::styled(
-                            prefix.to_string(),
+                            "▌ ".to_string(),
                             Style::default().fg(t.lavender).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(
@@ -1927,53 +1926,78 @@ fn build_message_lines(app: &AppState) -> Vec<Line<'static>> {
                 }
             }
             MsgRole::Assistant => {
-                let mut hdr = vec![
-                    Span::styled(
-                        if msg.streaming {
-                            format!("{spinner_frame} ")
-                        } else {
-                            "◆ ".to_string()
-                        },
-                        Style::default().fg(if msg.streaming { t.amber } else { t.accent }),
-                    ),
-                    Span::styled(
-                        format!("{} · {}", msg.provider, msg.model_label),
-                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
-                    ),
-                ];
+                // Right-aligned model/timing metadata (keeps left side purely for content).
+                let mut meta_spans: Vec<Span<'static>> = Vec::new();
                 if msg.streaming {
-                    if let Some(job) = &app.running
-                        && job.msg_index == idx
-                    {
-                        hdr.push(Span::styled(
-                            format!("  {}", fmt_duration(job.started_at.elapsed().as_millis())),
+                    let elapsed = app
+                        .running
+                        .as_ref()
+                        .filter(|j| j.msg_index == idx)
+                        .map(|j| fmt_duration(j.started_at.elapsed().as_millis()))
+                        .unwrap_or_default();
+                    meta_spans.push(Span::styled(
+                        format!("{spinner_frame} "),
+                        Style::default().fg(t.amber),
+                    ));
+                    meta_spans.push(Span::styled(
+                        format!("{} · {}", msg.provider, msg.model_label),
+                        Style::default().fg(t.muted),
+                    ));
+                    if !elapsed.is_empty() {
+                        meta_spans.push(Span::styled(
+                            format!(" · {elapsed}"),
                             Style::default().fg(t.amber),
                         ));
                     }
-                } else if let Some(ms) = msg.duration_ms {
-                    let ok = msg.exit_code.unwrap_or(0) == 0;
-                    hdr.push(Span::styled(
-                        if ok {
-                            format!("  {}", fmt_duration(ms))
-                        } else {
-                            format!(
-                                "  exit {} · {}",
-                                msg.exit_code.unwrap_or(1),
-                                fmt_duration(ms)
-                            )
-                        },
-                        Style::default().fg(if ok { t.green } else { t.red }),
+                } else {
+                    meta_spans.push(Span::styled(
+                        format!("{} · {}", msg.provider, msg.model_label),
+                        Style::default().fg(t.muted),
                     ));
+                    if let Some(ms) = msg.duration_ms {
+                        let ok = msg.exit_code.unwrap_or(0) == 0;
+                        meta_spans.push(Span::styled(
+                            if ok {
+                                format!(" · {}", fmt_duration(ms))
+                            } else {
+                                format!(" · exit {} · {}", msg.exit_code.unwrap_or(1), fmt_duration(ms))
+                            },
+                            Style::default().fg(if ok { t.green } else { t.red }),
+                        ));
+                    }
                 }
-                lines.push(Line::from(hdr));
 
-                if !msg.content.is_empty() {
-                    lines.extend(render_markdown_body(&msg.content, t));
+                let meta_w = Line::from(meta_spans.clone()).width();
+                let mut body_lines = if !msg.content.is_empty() {
+                    render_markdown_body(&msg.content, t)
                 } else if msg.streaming {
-                    lines.push(Line::from(Span::styled(
-                        "  thinking...",
+                    vec![Line::from(Span::styled(
+                        "thinking...",
                         Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
-                    )));
+                    ))]
+                } else {
+                    Vec::new()
+                };
+
+                if let Some(first) = body_lines.first() {
+                    let first_w = first.width();
+                    if width > meta_w + 3 && first_w + 3 + meta_w <= width {
+                        let mut merged = first.spans.clone();
+                        merged.push(Span::raw(" ".repeat(width - first_w - meta_w)));
+                        merged.extend(meta_spans);
+                        body_lines[0] = Line::from(merged);
+                    } else {
+                        let pad = width.saturating_sub(meta_w);
+                        let mut right_line = vec![Span::raw(" ".repeat(pad))];
+                        right_line.extend(meta_spans);
+                        lines.push(Line::from(right_line));
+                    }
+                    lines.extend(body_lines);
+                } else {
+                    let pad = width.saturating_sub(meta_w);
+                    let mut right_line = vec![Span::raw(" ".repeat(pad))];
+                    right_line.extend(meta_spans);
+                    lines.push(Line::from(right_line));
                 }
 
                 if !msg.stderr.is_empty() {
@@ -2125,9 +2149,9 @@ fn draw_chat(f: &mut ratatui::Frame, app: &mut AppState, area: Rect) {
         return;
     }
 
-    let lines = build_message_lines(app);
     let inner_width = area.width.saturating_sub(2) as usize;
     let inner_height = area.height as usize;
+    let lines = build_message_lines(app, inner_width);
     let total_visual = count_wrapped_lines(&lines, inner_width);
     let max_scroll = total_visual.saturating_sub(inner_height);
     app.max_scroll = max_scroll;
@@ -2770,5 +2794,26 @@ mod tests {
         assert_eq!(app.theme.id, "tokyo-night");
         handle_theme_key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
         assert_eq!(app.theme.id, "terminal");
+    }
+
+    #[test]
+    fn assistant_meta_aligns_right_or_stacks_when_wide() {
+        let mut app = AppState::new(RegistryConfig::default());
+        app.messages.push(ChatMessage {
+            role: MsgRole::Assistant,
+            provider: "agy".into(),
+            model_label: "Gemini Helium".into(),
+            content: "Droupadi Murmu.".into(),
+            stderr: String::new(),
+            duration_ms: Some(2900),
+            exit_code: Some(0),
+            streaming: false,
+        });
+        let lines = build_message_lines(&app, 80);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].width(), 80);
+
+        let narrow = build_message_lines(&app, 25);
+        assert_eq!(narrow.len(), 2);
     }
 }
