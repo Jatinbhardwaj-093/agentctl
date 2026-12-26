@@ -1899,19 +1899,88 @@ fn render_markdown_body(body: &str, t: &Theme) -> Vec<Line<'static>> {
     lines
 }
 
+fn assistant_meta_spans(
+    app: &AppState,
+    msg_idx: usize,
+    msg: &ChatMessage,
+    spinner_frame: &str,
+) -> Vec<Span<'static>> {
+    let t = app.theme;
+    let mut meta_spans: Vec<Span<'static>> = Vec::new();
+    if msg.streaming {
+        let elapsed = app
+            .running
+            .as_ref()
+            .filter(|j| j.msg_index == msg_idx)
+            .map(|j| fmt_duration(j.started_at.elapsed().as_millis()))
+            .unwrap_or_default();
+        meta_spans.push(Span::styled(
+            format!("{spinner_frame} "),
+            Style::default().fg(t.amber),
+        ));
+        meta_spans.push(Span::styled(
+            format!("{} · {}", msg.provider, msg.model_label),
+            Style::default().fg(t.muted),
+        ));
+        if !elapsed.is_empty() {
+            meta_spans.push(Span::styled(
+                format!(" · {elapsed}"),
+                Style::default().fg(t.amber),
+            ));
+        }
+    } else {
+        meta_spans.push(Span::styled(
+            format!("{} · {}", msg.provider, msg.model_label),
+            Style::default().fg(t.muted),
+        ));
+        if let Some(ms) = msg.duration_ms {
+            let ok = msg.exit_code.unwrap_or(0) == 0;
+            meta_spans.push(Span::styled(
+                if ok {
+                    format!(" · {}", fmt_duration(ms))
+                } else {
+                    format!(
+                        " · exit {} · {}",
+                        msg.exit_code.unwrap_or(1),
+                        fmt_duration(ms)
+                    )
+                },
+                Style::default().fg(if ok { t.green } else { t.red }),
+            ));
+        }
+    }
+    meta_spans
+}
+
 fn build_message_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
     let t = app.theme;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let spinner_frame = SPINNER[app.tick_count % SPINNER.len()];
 
     for (idx, msg) in app.messages.iter().enumerate() {
-        if idx > 0 {
+        let prev_is_user = idx > 0 && app.messages[idx - 1].role == MsgRole::User;
+        if idx > 0 && !(msg.role == MsgRole::Assistant && prev_is_user) {
             lines.push(Line::default());
         }
+
         match msg.role {
             MsgRole::User => {
-                for part in msg.content.split('\n') {
-                    lines.push(Line::from(vec![
+                // Attach paired assistant's model/timing metadata to the right side of the question.
+                let paired_meta = app
+                    .messages
+                    .get(idx + 1)
+                    .filter(|m| m.role == MsgRole::Assistant)
+                    .map(|m| assistant_meta_spans(app, idx + 1, m, spinner_frame));
+                let meta_w = paired_meta
+                    .as_ref()
+                    .map(|s| Line::from(s.clone()).width())
+                    .unwrap_or(0);
+
+                let q_parts: Vec<&str> = msg.content.split('\n').collect();
+                let mut placed_meta = false;
+
+                for (li, part) in q_parts.iter().enumerate() {
+                    let mut spans = vec![
                         Span::styled(
                             "▌ ".to_string(),
                             Style::default().fg(t.lavender).add_modifier(Modifier::BOLD),
@@ -1919,85 +1988,57 @@ fn build_message_lines(app: &AppState, width: usize) -> Vec<Line<'static>> {
                         Span::styled(
                             part.to_string(),
                             Style::default()
-                                .fg(t.text_strong)
+                                .fg(t.lavender)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                    ]));
-                }
-            }
-            MsgRole::Assistant => {
-                // Right-aligned model/timing metadata (keeps left side purely for content).
-                let mut meta_spans: Vec<Span<'static>> = Vec::new();
-                if msg.streaming {
-                    let elapsed = app
-                        .running
-                        .as_ref()
-                        .filter(|j| j.msg_index == idx)
-                        .map(|j| fmt_duration(j.started_at.elapsed().as_millis()))
-                        .unwrap_or_default();
-                    meta_spans.push(Span::styled(
-                        format!("{spinner_frame} "),
-                        Style::default().fg(t.amber),
-                    ));
-                    meta_spans.push(Span::styled(
-                        format!("{} · {}", msg.provider, msg.model_label),
-                        Style::default().fg(t.muted),
-                    ));
-                    if !elapsed.is_empty() {
-                        meta_spans.push(Span::styled(
-                            format!(" · {elapsed}"),
-                            Style::default().fg(t.amber),
-                        ));
+                    ];
+                    if li == 0
+                        && let Some(meta) = &paired_meta
+                    {
+                        let left_w = Line::from(spans.clone()).width();
+                        if width > meta_w + 3 && left_w + 3 + meta_w <= width {
+                            spans.push(Span::raw(" ".repeat(width - left_w - meta_w)));
+                            spans.extend(meta.clone());
+                            placed_meta = true;
+                        }
                     }
-                } else {
-                    meta_spans.push(Span::styled(
-                        format!("{} · {}", msg.provider, msg.model_label),
-                        Style::default().fg(t.muted),
-                    ));
-                    if let Some(ms) = msg.duration_ms {
-                        let ok = msg.exit_code.unwrap_or(0) == 0;
-                        meta_spans.push(Span::styled(
-                            if ok {
-                                format!(" · {}", fmt_duration(ms))
-                            } else {
-                                format!(" · exit {} · {}", msg.exit_code.unwrap_or(1), fmt_duration(ms))
-                            },
-                            Style::default().fg(if ok { t.green } else { t.red }),
-                        ));
-                    }
+                    lines.push(Line::from(spans));
                 }
 
-                let meta_w = Line::from(meta_spans.clone()).width();
-                let mut body_lines = if !msg.content.is_empty() {
-                    render_markdown_body(&msg.content, t)
-                } else if msg.streaming {
-                    vec![Line::from(Span::styled(
-                        "thinking...",
-                        Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
-                    ))]
-                } else {
-                    Vec::new()
-                };
-
-                if let Some(first) = body_lines.first() {
-                    let first_w = first.width();
-                    if width > meta_w + 3 && first_w + 3 + meta_w <= width {
-                        let mut merged = first.spans.clone();
-                        merged.push(Span::raw(" ".repeat(width - first_w - meta_w)));
-                        merged.extend(meta_spans);
-                        body_lines[0] = Line::from(merged);
-                    } else {
-                        let pad = width.saturating_sub(meta_w);
-                        let mut right_line = vec![Span::raw(" ".repeat(pad))];
-                        right_line.extend(meta_spans);
-                        lines.push(Line::from(right_line));
-                    }
-                    lines.extend(body_lines);
-                } else {
+                // If question was too wide to share line 1, tuck metadata flush-right just above underline.
+                if !placed_meta
+                    && let Some(meta) = paired_meta
+                {
                     let pad = width.saturating_sub(meta_w);
                     let mut right_line = vec![Span::raw(" ".repeat(pad))];
-                    right_line.extend(meta_spans);
+                    right_line.extend(meta);
                     lines.push(Line::from(right_line));
+                }
+
+                // Crisp underline separating the question from the answer block.
+                lines.push(Line::from(Span::styled(
+                    "─".repeat(width.max(1)),
+                    Style::default().fg(t.muted),
+                )));
+            }
+            MsgRole::Assistant => {
+                // Only render metadata here if this assistant turn isn't preceded by a user question.
+                if !prev_is_user {
+                    let meta = assistant_meta_spans(app, idx, msg, spinner_frame);
+                    let meta_w = Line::from(meta.clone()).width();
+                    let pad = width.saturating_sub(meta_w);
+                    let mut right_line = vec![Span::raw(" ".repeat(pad))];
+                    right_line.extend(meta);
+                    lines.push(Line::from(right_line));
+                }
+
+                if !msg.content.is_empty() {
+                    lines.extend(render_markdown_body(&msg.content, t));
+                } else if msg.streaming {
+                    lines.push(Line::from(Span::styled(
+                        "thinking...",
+                        Style::default().fg(t.muted).add_modifier(Modifier::ITALIC),
+                    )));
                 }
 
                 if !msg.stderr.is_empty() {
@@ -2797,8 +2838,18 @@ mod tests {
     }
 
     #[test]
-    fn assistant_meta_aligns_right_or_stacks_when_wide() {
+    fn question_carries_right_meta_and_underline() {
         let mut app = AppState::new(RegistryConfig::default());
+        app.messages.push(ChatMessage {
+            role: MsgRole::User,
+            provider: "agy".into(),
+            model_label: "Gemini Helium".into(),
+            content: "president of india".into(),
+            stderr: String::new(),
+            duration_ms: None,
+            exit_code: None,
+            streaming: false,
+        });
         app.messages.push(ChatMessage {
             role: MsgRole::Assistant,
             provider: "agy".into(),
@@ -2809,11 +2860,18 @@ mod tests {
             exit_code: Some(0),
             streaming: false,
         });
-        let lines = build_message_lines(&app, 80);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].width(), 80);
 
-        let narrow = build_message_lines(&app, 25);
-        assert_eq!(narrow.len(), 2);
+        let lines = build_message_lines(&app, 80);
+        // Line 0: question + right-aligned model/time
+        // Line 1: underline rule
+        // Line 2: pure answer block
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].width(), 80);
+        assert_eq!(lines[1].width(), 80);
+        assert_eq!(lines[2].to_string(), "Droupadi Murmu.");
+
+        // Narrow terminal stacks metadata flush-right above underline
+        let narrow = build_message_lines(&app, 30);
+        assert_eq!(narrow.len(), 4);
     }
 }
