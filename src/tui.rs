@@ -43,8 +43,60 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
         desc: "Switch provider / model / agent (keeps context)",
     },
     SlashCmd {
+        cmd: "/ask",
+        desc: "Send one-off prompt to another provider (/ask <p> <msg>)",
+    },
+    SlashCmd {
+        cmd: "/compare",
+        desc: "Run prompt across all logged-in providers concurrently",
+    },
+    SlashCmd {
         cmd: "/effort",
         desc: "Switch reasoning effort (low / medium / high / xhigh)",
+    },
+    SlashCmd {
+        cmd: "/file",
+        desc: "Attach local file contents (/file <path> [prompt])",
+    },
+    SlashCmd {
+        cmd: "/diff",
+        desc: "Inspect git diff (or /diff <prompt> to review)",
+    },
+    SlashCmd {
+        cmd: "/sh",
+        desc: "Run shell command (shorthand: !<cmd>)",
+    },
+    SlashCmd {
+        cmd: "/cd",
+        desc: "Change working directory & reload project memory",
+    },
+    SlashCmd {
+        cmd: "/handoff",
+        desc: "Summarize conversation into shared project memory",
+    },
+    SlashCmd {
+        cmd: "/pin",
+        desc: "Add/list/clear persistent instructions for all models",
+    },
+    SlashCmd {
+        cmd: "/retry",
+        desc: "Re-run last prompt with current model/effort",
+    },
+    SlashCmd {
+        cmd: "/undo",
+        desc: "Remove last turn & restore prompt for editing",
+    },
+    SlashCmd {
+        cmd: "/compact",
+        desc: "Trim older turns to keep most recent 4",
+    },
+    SlashCmd {
+        cmd: "/copy",
+        desc: "Copy last assistant response to clipboard",
+    },
+    SlashCmd {
+        cmd: "/rename",
+        desc: "Rename current saved session",
     },
     SlashCmd {
         cmd: "/theme",
@@ -148,6 +200,7 @@ enum Overlay {
 
 enum AppEvent {
     Stream(StreamEvent),
+    IndexedFinished { msg_index: usize, result: RunResult },
     CatalogUpdated(Vec<CatalogEntry>),
 }
 
@@ -166,8 +219,12 @@ struct AppState {
     active: CatalogEntry,
     project: String,
     session_id: String,
+    session_title: Option<String>,
     skills: Vec<Skill>,
     active_skills: Vec<String>,
+    pinned_rules: Vec<String>,
+    extra_context: Vec<String>,
+    save_next_to_memory: Option<usize>,
     messages: Vec<ChatMessage>,
     warm_agy: Arc<Mutex<Option<WarmAgy>>>,
     running: Option<RunningJob>,
@@ -229,8 +286,12 @@ impl AppState {
             active,
             project,
             session_id: memory::new_session_id(),
+            session_title: None,
             skills,
             active_skills: Vec::new(),
+            pinned_rules: Vec::new(),
+            extra_context: Vec::new(),
+            save_next_to_memory: None,
             messages: Vec::new(),
             warm_agy: Arc::new(Mutex::new(None)),
             running: None,
@@ -269,14 +330,16 @@ impl AppState {
         if user_msgs.is_empty() {
             return;
         }
-        let title = user_msgs[0]
-            .content
-            .lines()
-            .next()
-            .unwrap_or("conversation")
-            .chars()
-            .take(60)
-            .collect::<String>();
+        let title = self.session_title.clone().unwrap_or_else(|| {
+            user_msgs[0]
+                .content
+                .lines()
+                .next()
+                .unwrap_or("conversation")
+                .chars()
+                .take(60)
+                .collect::<String>()
+        });
         let messages = self
             .messages
             .iter()
@@ -310,6 +373,7 @@ impl AppState {
     fn restore_session(&mut self, sess: SavedSession) {
         self.cancel_running();
         self.session_id = sess.id;
+        self.session_title = Some(sess.title);
         self.active_skills = sess.active_skills;
         self.messages = sess
             .messages
@@ -778,6 +842,16 @@ async fn tui_loop(
             Some(ev) = rx.recv() => {
                 match ev {
                     AppEvent::Stream(sev) => handle_stream_event(&mut app, sev),
+                    AppEvent::IndexedFinished { msg_index, result } => {
+                        if let Some(msg) = app.messages.get_mut(msg_index) {
+                            msg.streaming = false;
+                            msg.duration_ms = Some(result.duration_ms);
+                            msg.exit_code = Some(if result.timed_out { 124 } else { result.exit_code });
+                            msg.content = result.stdout.trim_end_matches('\n').to_string();
+                            msg.stderr = result.stderr.trim_end_matches('\n').to_string();
+                        }
+                        app.persist_session();
+                    }
                     AppEvent::CatalogUpdated(items) => app.apply_catalog(items),
                 }
             }
@@ -912,6 +986,18 @@ fn handle_stream_event(app: &mut AppState, ev: StreamEvent) {
                         .push_str(&format!("[timeout after {}]", fmt_duration(res.duration_ms)));
                 }
             }
+            if app.save_next_to_memory == Some(msg_idx) {
+                app.save_next_to_memory = None;
+                if let Some(msg) = app.messages.get(msg_idx)
+                    && !msg.content.trim().is_empty()
+                {
+                    let summary = format!("Handoff summary:\n{}", msg.content.trim());
+                    match memory::append_project_memory(&app.project, &summary) {
+                        Ok(p) => app.set_toast(format!("Handoff saved -> {}", p.display())),
+                        Err(e) => app.set_toast(format!("Handoff save failed: {e}")),
+                    }
+                }
+            }
             app.persist_session();
         }
     }
@@ -925,10 +1011,90 @@ fn fmt_duration(ms: u128) -> String {
     }
 }
 
-fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<AppEvent>) {
-    let provider = app.active.provider.clone();
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("pbcopy");
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = Command::new("wl-copy");
+
+    let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(text.as_bytes())?;
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        anyhow::bail!("clipboard command exited with {status}");
+    }
+    Ok(())
+}
+
+fn compose_full_prompt(app: &AppState, prompt: &str) -> String {
+    let mut contextual_prompt = build_contextual_prompt(&app.messages, prompt, MAX_CONTEXT_CHARS);
+    let proj_mem = memory::load_project_memory(&app.project);
+    let active_skill_blocks: Vec<String> = app
+        .skills
+        .iter()
+        .filter(|s| app.active_skills.iter().any(|n| n.eq_ignore_ascii_case(&s.name)))
+        .map(|s| format!("### Skill: {}\n{}", s.name, s.content.trim()))
+        .collect();
+
+    if !app.pinned_rules.is_empty()
+        || !proj_mem.trim().is_empty()
+        || !active_skill_blocks.is_empty()
+        || !app.extra_context.is_empty()
+    {
+        let mut prefix = String::new();
+        if !app.pinned_rules.is_empty() {
+            prefix.push_str("<pinned_instructions>\n");
+            for rule in &app.pinned_rules {
+                prefix.push_str("- ");
+                prefix.push_str(rule);
+                prefix.push('\n');
+            }
+            prefix.push_str("</pinned_instructions>\n\n");
+        }
+        if !proj_mem.trim().is_empty() {
+            let mem_slice: String = proj_mem.chars().take(4000).collect();
+            prefix.push_str("<project_memory>\n");
+            prefix.push_str(mem_slice.trim());
+            prefix.push_str("\n</project_memory>\n\n");
+        }
+        if !active_skill_blocks.is_empty() {
+            prefix.push_str("<active_skills>\n");
+            prefix.push_str(&active_skill_blocks.join("\n\n"));
+            prefix.push_str("\n</active_skills>\n\n");
+        }
+        if !app.extra_context.is_empty() {
+            prefix.push_str("<attached_context>\n");
+            prefix.push_str(&app.extra_context.join("\n\n"));
+            prefix.push_str("\n</attached_context>\n\n");
+        }
+        contextual_prompt = format!("{prefix}{contextual_prompt}");
+    }
+    contextual_prompt
+}
+
+fn send_message_with_target(
+    app: &mut AppState,
+    target: &CatalogEntry,
+    prompt: String,
+    tx: &mpsc::UnboundedSender<AppEvent>,
+) {
+    let provider = target.provider.clone();
     let Some(spec) = app.config.agents.get(&provider).cloned() else {
-        app.set_toast("No active agent configured. Use /agent");
+        app.set_toast(format!("Provider '{provider}' not configured. Use /agent"));
         return;
     };
     if !spec.is_available() {
@@ -941,34 +1107,11 @@ fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<A
 
     app.cancel_running();
 
-    let mut contextual_prompt = build_contextual_prompt(&app.messages, &prompt, MAX_CONTEXT_CHARS);
-    let proj_mem = memory::load_project_memory(&app.project);
-    let active_skill_blocks: Vec<String> = app
-        .skills
-        .iter()
-        .filter(|s| app.active_skills.iter().any(|n| n.eq_ignore_ascii_case(&s.name)))
-        .map(|s| format!("### Skill: {}\n{}", s.name, s.content.trim()))
-        .collect();
-
-    if !proj_mem.trim().is_empty() || !active_skill_blocks.is_empty() {
-        let mut prefix = String::new();
-        if !proj_mem.trim().is_empty() {
-            let mem_slice: String = proj_mem.chars().take(4000).collect();
-            prefix.push_str("<project_memory>\n");
-            prefix.push_str(mem_slice.trim());
-            prefix.push_str("\n</project_memory>\n\n");
-        }
-        if !active_skill_blocks.is_empty() {
-            prefix.push_str("<active_skills>\n");
-            prefix.push_str(&active_skill_blocks.join("\n\n"));
-            prefix.push_str("\n</active_skills>\n\n");
-        }
-        contextual_prompt = format!("{prefix}{contextual_prompt}");
-    }
-    let model = app.active.model_arg().map(|s| s.to_string());
-    let agent_id = app.active.agent_arg().map(|s| s.to_string());
-    let effort = app.active.effort_arg().map(|s| s.to_string());
-    let model_label = app.active.display_model_name();
+    let contextual_prompt = compose_full_prompt(app, &prompt);
+    let model = target.model_arg().map(|s| s.to_string());
+    let agent_id = target.agent_arg().map(|s| s.to_string());
+    let effort = target.effort_arg().map(|s| s.to_string());
+    let model_label = target.display_model_name();
 
     app.messages.push(ChatMessage {
         role: MsgRole::User,
@@ -1065,6 +1208,133 @@ fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<A
     });
 }
 
+fn send_message(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<AppEvent>) {
+    let active = app.active.clone();
+    send_message_with_target(app, &active, prompt, tx);
+}
+
+fn send_compare(app: &mut AppState, prompt: String, tx: &mpsc::UnboundedSender<AppEvent>) {
+    // Pick one entry per distinct logged-in provider (preferring active selection for its provider).
+    let mut providers: Vec<CatalogEntry> = Vec::new();
+    for entry in &app.catalog {
+        if !entry.available {
+            continue;
+        }
+        if providers.iter().any(|p| p.provider == entry.provider) {
+            continue;
+        }
+        if entry.provider == app.active.provider {
+            providers.push(app.active.clone());
+        } else {
+            providers.push(entry.clone());
+        }
+    }
+    if providers.is_empty() {
+        app.set_toast("No logged-in providers available");
+        return;
+    }
+
+    app.cancel_running();
+    let full_prompt = compose_full_prompt(app, &prompt);
+    let timeout = Duration::from_secs(app.config.timeout_secs);
+    app.auto_scroll = true;
+    app.set_toast(format!("Comparing across {} provider(s)...", providers.len()));
+
+    for target in providers {
+        let Some(spec) = app.config.agents.get(&target.provider).cloned() else {
+            continue;
+        };
+        let label = target.display_model_name();
+        app.messages.push(ChatMessage {
+            role: MsgRole::User,
+            provider: target.provider.clone(),
+            model_label: label.clone(),
+            content: prompt.clone(),
+            stderr: String::new(),
+            duration_ms: None,
+            exit_code: None,
+            streaming: false,
+        });
+        let msg_index = app.messages.len();
+        app.messages.push(ChatMessage {
+            role: MsgRole::Assistant,
+            provider: target.provider.clone(),
+            model_label: label,
+            content: String::new(),
+            stderr: String::new(),
+            duration_ms: None,
+            exit_code: None,
+            streaming: true,
+        });
+
+        let app_tx = tx.clone();
+        let provider = target.provider.clone();
+        let model = target.model_arg().map(|s| s.to_string());
+        let agent_id = target.agent_arg().map(|s| s.to_string());
+        let effort = target.effort_arg().map(|s| s.to_string());
+        let p_copy = full_prompt.clone();
+        let cmd_name = spec.command.clone();
+        tokio::spawn(async move {
+            let opts = RunOptions {
+                timeout,
+                model,
+                agent_id,
+                effort,
+                ..Default::default()
+            };
+            let result = match run_agent(&provider, &spec, &p_copy, &opts, None).await {
+                Ok(r) => r,
+                Err(err) => RunResult {
+                    agent: provider,
+                    command: cmd_name,
+                    exit_code: 1,
+                    stdout: String::new(),
+                    stderr: format!("{err:#}"),
+                    duration_ms: 0,
+                    timed_out: false,
+                },
+            };
+            let _ = app_tx.send(AppEvent::IndexedFinished { msg_index, result });
+        });
+    }
+}
+
+fn run_shell_command(app: &mut AppState, cmd_str: &str) {
+    let output = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd_str)
+        .output();
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let mut combined = String::new();
+            if !stdout.is_empty() {
+                combined.push_str(&stdout);
+            }
+            if !stderr.is_empty() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(&stderr);
+            }
+            let code = out.status.code().unwrap_or(1);
+            let trimmed: String = combined.trim().chars().take(4000).collect();
+            let display = if trimmed.is_empty() {
+                format!("$ {cmd_str}\n(exit {code}, no output)")
+            } else {
+                format!("$ {cmd_str}\n(exit {code})\n{trimmed}")
+            };
+            app.push_system_note(display.clone());
+            app.extra_context.push(format!("<shell_output cmd=\"{cmd_str}\">\n{trimmed}\n</shell_output>"));
+            if app.extra_context.len() > 6 {
+                app.extra_context.remove(0);
+            }
+        }
+        Err(e) => app.set_toast(format!("Shell error: {e}")),
+    }
+}
+
 /// Returns `Ok(true)` if the terminal event stream must be recreated (after `/tty`).
 fn handle_submit(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -1078,6 +1348,14 @@ fn handle_submit(
 
     let trimmed = raw.trim();
     if trimmed.is_empty() {
+        return Ok(false);
+    }
+
+    // Shorthand `!<cmd>` runs a shell command immediately.
+    if let Some(sh_cmd) = trimmed.strip_prefix('!')
+        && !sh_cmd.trim().is_empty()
+    {
+        run_shell_command(app, sh_cmd.trim());
         return Ok(false);
     }
 
@@ -1105,6 +1383,248 @@ fn handle_submit(
                     }
                 }
                 app.open_agent_picker(arg);
+                return Ok(false);
+            }
+            "/ask" | "/delegate" => {
+                let mut sp = arg.splitn(2, char::is_whitespace);
+                let target_q = sp.next().unwrap_or("").trim();
+                let body = sp.next().unwrap_or("").trim();
+                if target_q.is_empty() || body.is_empty() {
+                    app.set_toast("Usage: /ask <provider-or-model> <prompt>");
+                    return Ok(false);
+                }
+                let q = target_q.to_lowercase();
+                let matched = app
+                    .catalog
+                    .iter()
+                    .find(|e| e.available && e.provider.to_lowercase() == q)
+                    .or_else(|| app.catalog.iter().find(|e| e.available && e.matches(&q)))
+                    .cloned();
+                if let Some(entry) = matched {
+                    send_message_with_target(app, &entry, body.to_string(), tx);
+                } else {
+                    app.set_toast(format!("No ready provider/model matching '{target_q}'"));
+                }
+                return Ok(false);
+            }
+            "/compare" | "/fanout" | "/all" => {
+                if arg.is_empty() {
+                    app.set_toast("Usage: /compare <prompt>");
+                    return Ok(false);
+                }
+                send_compare(app, arg.to_string(), tx);
+                return Ok(false);
+            }
+            "/file" | "/read" | "/add" => {
+                let mut sp = arg.splitn(2, char::is_whitespace);
+                let raw_path = sp.next().unwrap_or("").trim();
+                let prompt_after = sp.next().unwrap_or("").trim();
+                if raw_path.is_empty() {
+                    app.set_toast("Usage: /file <path> [prompt]");
+                    return Ok(false);
+                }
+                let path = expand_tilde(raw_path);
+                match fs::read_to_string(&path) {
+                    Ok(content) => {
+                        let clipped: String = content.chars().take(16_000).collect();
+                        let truncated = content.chars().count() > 16_000;
+                        app.extra_context.push(format!(
+                            "<file path=\"{}\">\n{clipped}\n</file>",
+                            path.display()
+                        ));
+                        if app.extra_context.len() > 6 {
+                            app.extra_context.remove(0);
+                        }
+                        if !prompt_after.is_empty() {
+                            send_message(app, prompt_after.to_string(), tx);
+                        } else {
+                            app.push_system_note(format!(
+                                "Attached file: {} ({} chars{})",
+                                path.display(),
+                                clipped.chars().count(),
+                                if truncated { ", truncated" } else { "" }
+                            ));
+                        }
+                    }
+                    Err(e) => app.set_toast(format!("Read failed: {e}")),
+                }
+                return Ok(false);
+            }
+            "/diff" => {
+                let out = std::process::Command::new("git")
+                    .args(["diff", "--stat"])
+                    .output()
+                    .and_then(|_| std::process::Command::new("git").arg("diff").output());
+                match out {
+                    Ok(o) => {
+                        let diff_text = String::from_utf8_lossy(&o.stdout);
+                        if diff_text.trim().is_empty() {
+                            app.set_toast("Working tree clean (no git diff)");
+                        } else {
+                            let clipped: String = diff_text.chars().take(16_000).collect();
+                            app.extra_context
+                                .push(format!("<git_diff>\n{clipped}\n</git_diff>"));
+                            if app.extra_context.len() > 6 {
+                                app.extra_context.remove(0);
+                            }
+                            if !arg.is_empty() {
+                                send_message(app, arg.to_string(), tx);
+                            } else {
+                                let preview: String = clipped.lines().take(24).collect::<Vec<_>>().join("\n");
+                                app.push_system_note(format!(
+                                    "Attached git diff ({} chars):\n{preview}",
+                                    clipped.chars().count()
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => app.set_toast(format!("git diff failed: {e}")),
+                }
+                return Ok(false);
+            }
+            "/sh" | "/shell" | "/run" => {
+                if arg.is_empty() {
+                    app.set_toast("Usage: /sh <command> (or !<command>)");
+                    return Ok(false);
+                }
+                run_shell_command(app, arg);
+                return Ok(false);
+            }
+            "/cd" => {
+                if arg.is_empty() {
+                    let cwd = std::env::current_dir()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    app.push_system_note(format!("cwd: {cwd} (project: {})", app.project));
+                    return Ok(false);
+                }
+                let target = expand_tilde(arg);
+                match std::env::set_current_dir(&target) {
+                    Ok(()) => {
+                        app.project = memory::current_project_name();
+                        app.reset_warm_agy();
+                        app.prewarm_if_agy();
+                        let cwd = std::env::current_dir()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|_| target.display().to_string());
+                        app.set_toast(format!("cd -> {cwd}"));
+                        app.push_system_note(format!("cwd: {cwd} (project memory: {})", app.project));
+                    }
+                    Err(e) => app.set_toast(format!("cd failed: {e}")),
+                }
+                return Ok(false);
+            }
+            "/handoff" | "/summary" => {
+                if app.context_turns() == 0 {
+                    app.set_toast("No conversation to summarize yet");
+                    return Ok(false);
+                }
+                send_message(
+                    app,
+                    "Write a concise bullet handoff summary of this conversation: key decisions, facts, code changes, and open next steps.".into(),
+                    tx,
+                );
+                if let Some(job) = &app.running {
+                    app.save_next_to_memory = Some(job.msg_index);
+                }
+                return Ok(false);
+            }
+            "/pin" | "/system" => {
+                if arg.is_empty() {
+                    if app.pinned_rules.is_empty() {
+                        app.push_system_note("No pinned instructions. Use `/pin <rule>` or `/pin clear`.");
+                    } else {
+                        let mut lines = vec!["Pinned instructions (shared across all models):".to_string()];
+                        for (i, r) in app.pinned_rules.iter().enumerate() {
+                            lines.push(format!("  {}. {r}", i + 1));
+                        }
+                        app.push_system_note(lines.join("\n"));
+                    }
+                } else if arg.eq_ignore_ascii_case("clear") {
+                    app.pinned_rules.clear();
+                    app.set_toast("Cleared pinned instructions");
+                } else {
+                    app.pinned_rules.push(arg.to_string());
+                    app.set_toast("Pinned instruction for all models");
+                }
+                return Ok(false);
+            }
+            "/retry" | "/redo" => {
+                let last_user = app
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == MsgRole::User)
+                    .map(|m| m.content.clone());
+                if let Some(prompt) = last_user {
+                    send_message(app, prompt, tx);
+                } else {
+                    app.set_toast("No previous prompt to retry");
+                }
+                return Ok(false);
+            }
+            "/undo" | "/pop" => {
+                app.cancel_running();
+                if let Some(last_u) = app.messages.iter().rposition(|m| m.role == MsgRole::User) {
+                    let restored = app.messages[last_u].content.clone();
+                    app.messages.truncate(last_u);
+                    app.input = restored;
+                    app.cursor = app.input.len();
+                    app.reset_warm_agy();
+                    app.set_toast("Undid last turn (prompt restored)");
+                } else {
+                    app.set_toast("Nothing to undo");
+                }
+                return Ok(false);
+            }
+            "/compact" => {
+                let mut user_positions: Vec<usize> = app
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.role == MsgRole::User)
+                    .map(|(i, _)| i)
+                    .collect();
+                if user_positions.len() <= 4 {
+                    app.set_toast("Context already compact (<= 4 turns)");
+                } else {
+                    let keep_from = user_positions.remove(user_positions.len() - 4);
+                    let dropped = app.messages[..keep_from]
+                        .iter()
+                        .filter(|m| m.role == MsgRole::User)
+                        .count();
+                    app.messages.drain(..keep_from);
+                    app.extra_context.clear();
+                    app.reset_warm_agy();
+                    app.set_toast(format!("Compacted: dropped {dropped} older turn(s)"));
+                }
+                return Ok(false);
+            }
+            "/copy" => {
+                let last_ans = app
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == MsgRole::Assistant && !m.content.trim().is_empty())
+                    .map(|m| m.content.clone());
+                if let Some(text) = last_ans {
+                    match copy_to_clipboard(&text) {
+                        Ok(()) => app.set_toast(format!("Copied {} chars to clipboard", text.chars().count())),
+                        Err(e) => app.set_toast(format!("Copy failed: {e}")),
+                    }
+                } else {
+                    app.set_toast("No assistant response to copy");
+                }
+                return Ok(false);
+            }
+            "/rename" => {
+                if arg.is_empty() {
+                    app.set_toast("Usage: /rename <title>");
+                } else {
+                    app.session_title = Some(arg.to_string());
+                    app.persist_session();
+                    app.set_toast(format!("Session renamed: {arg}"));
+                }
                 return Ok(false);
             }
             "/effort" => {
@@ -1325,6 +1845,9 @@ fn handle_submit(
                 app.cancel_running();
                 app.reset_warm_agy();
                 app.messages.clear();
+                app.extra_context.clear();
+                app.session_title = None;
+                app.save_next_to_memory = None;
                 app.session_id = memory::new_session_id();
                 app.scroll = 0;
                 app.max_scroll = 0;
@@ -1493,6 +2016,9 @@ fn handle_key(
             app.cancel_running();
             app.reset_warm_agy();
             app.messages.clear();
+            app.extra_context.clear();
+            app.session_title = None;
+            app.save_next_to_memory = None;
             app.session_id = memory::new_session_id();
             app.scroll = 0;
             app.max_scroll = 0;
@@ -2702,26 +3228,30 @@ fn draw_attach_modal(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
 }
 
 fn draw_help_modal(f: &mut ratatui::Frame, t: &Theme, area: Rect) {
-    let popup = centered_rect(66, 20, area);
+    let popup = centered_rect(72, 24, area);
     f.render_widget(Clear, popup);
     let k = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
     let d = Style::default().fg(t.text);
     let rows = vec![
-        Line::from(vec![Span::styled("  /agent (Ctrl+P)   ", k), Span::styled("Search & switch model (←/→ effort)", d)]),
-        Line::from(vec![Span::styled("  /effort (Sh+Tab)  ", k), Span::styled("Adjust reasoning effort for active model", d)]),
-        Line::from(vec![Span::styled("  /theme (Ctrl+T)   ", k), Span::styled("Pick theme w/ live preview (incl. native)", d)]),
-        Line::from(vec![Span::styled("  /memory [add|clr] ", k), Span::styled("Shared project memory across all models", d)]),
-        Line::from(vec![Span::styled("  /skills [name]    ", k), Span::styled("List or toggle shared SKILL.md skills", d)]),
-        Line::from(vec![Span::styled("  /sessions [id]    ", k), Span::styled("List or resume saved conversations", d)]),
-        Line::from(vec![Span::styled("  /status           ", k), Span::styled("Show active model, theme & context stats", d)]),
-        Line::from(vec![Span::styled("  /doctor           ", k), Span::styled("Check config & detected provider CLIs", d)]),
-        Line::from(vec![Span::styled("  /context          ", k), Span::styled("Inspect rolling context window usage", d)]),
-        Line::from(vec![Span::styled("  /export [path]    ", k), Span::styled("Save conversation as markdown", d)]),
-        Line::from(vec![Span::styled("  /attach / /detach ", k), Span::styled("Attach or remove custom CLI agents", d)]),
-        Line::from(vec![Span::styled("  /tty (Ctrl+O)     ", k), Span::styled("Drop into active provider native TTY", d)]),
-        Line::from(vec![Span::styled("  /new / /clear     ", k), Span::styled("New conversation or clear view", d)]),
-        Line::from(vec![Span::styled("  /reload (Ctrl+R)  ", k), Span::styled("Reload config & rediscover models", d)]),
-        Line::from(vec![Span::styled("  /quit (Ctrl+D/Z)  ", k), Span::styled("Exit agentctl (Ctrl+Q/C also work)", d)]),
+        Line::from(vec![Span::styled("  /agent (Ctrl+P)     ", k), Span::styled("Search & switch model (←/→ effort)", d)]),
+        Line::from(vec![Span::styled("  /ask <p> <msg>      ", k), Span::styled("One-off prompt to another provider", d)]),
+        Line::from(vec![Span::styled("  /compare <msg>      ", k), Span::styled("Run across all ready providers in parallel", d)]),
+        Line::from(vec![Span::styled("  /effort (Sh+Tab)    ", k), Span::styled("Adjust reasoning effort for active model", d)]),
+        Line::from(vec![Span::styled("  /file <path> [msg]  ", k), Span::styled("Attach local file contents to context", d)]),
+        Line::from(vec![Span::styled("  /diff [msg]         ", k), Span::styled("Attach or review current git diff", d)]),
+        Line::from(vec![Span::styled("  /sh <cmd> (!<cmd>)  ", k), Span::styled("Run shell command & attach output", d)]),
+        Line::from(vec![Span::styled("  /cd <path>          ", k), Span::styled("Switch working directory & project memory", d)]),
+        Line::from(vec![Span::styled("  /handoff            ", k), Span::styled("Summarize chat into shared project memory", d)]),
+        Line::from(vec![Span::styled("  /pin <rule|clear>   ", k), Span::styled("Persistent instructions for all models", d)]),
+        Line::from(vec![Span::styled("  /retry / /undo      ", k), Span::styled("Re-run last turn or restore prompt", d)]),
+        Line::from(vec![Span::styled("  /compact / /copy    ", k), Span::styled("Trim old turns or copy last answer", d)]),
+        Line::from(vec![Span::styled("  /memory / /skills   ", k), Span::styled("Shared project memory & SKILL.md skills", d)]),
+        Line::from(vec![Span::styled("  /sessions / /rename ", k), Span::styled("List, resume, or rename saved chats", d)]),
+        Line::from(vec![Span::styled("  /theme (Ctrl+T)     ", k), Span::styled("Pick theme w/ live preview (incl. native)", d)]),
+        Line::from(vec![Span::styled("  /status / /doctor   ", k), Span::styled("Active state, config & CLI checks", d)]),
+        Line::from(vec![Span::styled("  /export / /tty      ", k), Span::styled("Export markdown or open native TTY", d)]),
+        Line::from(vec![Span::styled("  /attach / /detach   ", k), Span::styled("Manage custom attached CLI agents", d)]),
+        Line::from(vec![Span::styled("  /new / /clear / /q  ", k), Span::styled("Reset, clear, or quit (Ctrl+D/Z/Q/C)", d)]),
         Line::default(),
         Line::from(Span::styled("  Both /command and \\command work · Shift/Alt+Enter newline · Esc cancel", Style::default().fg(t.muted))),
         Line::from(Span::styled("  Press Esc or F1 to close", Style::default().fg(t.muted))),

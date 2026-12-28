@@ -71,11 +71,21 @@ Clean Antigravity-style unified chat: no cluttered top tabs, continuous shared c
 | Command / Key | Action |
 |---|---|
 | `/agent` (`Ctrl+P` / `F2`) | Open searchable picker (`←`/`→` switches model effort tier inline) |
+| `/ask <provider> <msg>` | Send a one-off prompt to another provider without switching active model |
+| `/compare <msg>` | Run the same prompt across all logged-in providers concurrently |
 | `/effort [level]` (`Shift+Tab`) | Adjust reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`) |
+| `/file <path> [msg]` | Attach local file contents to shared context (optional prompt) |
+| `/diff [msg]` | Attach or review current `git diff` |
+| `/sh <cmd>` (`!<cmd>`) | Run a shell command and attach its output as context |
+| `/cd <path>` | Change working directory and reload project memory |
+| `/handoff` | Summarize conversation directly into shared project memory |
+| `/pin <rule\|clear>` | Add, list, or clear persistent instructions shared across all models |
+| `/retry` / `/undo` | Re-run last prompt with current model/effort, or pop & edit last turn |
+| `/compact` / `/copy` | Trim older turns to recent 4, or copy last response to clipboard |
 | `/theme` (`Ctrl+T` / `F3`) | Live-preview theme picker (persisted in `agents.toml`) |
 | `/memory [add <note>\|clear]` | Shared project memory injected across every model/provider |
 | `/skills [name]` | Discover & toggle shared `SKILL.md` skills (reads `~/.agents/skills` & Antigravity skills) |
-| `/sessions [id]` | Auto-saved cross-model conversations; list or resume anytime |
+| `/sessions [id]` / `/rename` | Auto-saved cross-model conversations; list, resume, or rename |
 | `/status` | Show active provider, model, theme, and context stats |
 | `/doctor` | Check config path and detected provider CLIs |
 | `/context` | Inspect rolling conversation context usage |
